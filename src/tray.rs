@@ -464,6 +464,7 @@ mod tests {
         let snapshot = EngineSnapshot {
             load: LoadState::Ready,
             torrents: vec![view(TorrentStatus::Downloading, 2 * 1024 * 1024)],
+            pending_add: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::new(),

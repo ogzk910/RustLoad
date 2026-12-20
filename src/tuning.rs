@@ -10,7 +10,6 @@ pub struct TuningProfile {
     pub blocking_threads: usize,
     pub peer_limit: usize,
     pub concurrent_init: usize,
-    pub request_window: usize,
     pub connect_timeout_secs: u64,
     pub read_write_timeout_secs: u64,
 }
@@ -18,19 +17,18 @@ pub struct TuningProfile {
 impl TuningProfile {
     pub fn from_hardware(hw: &HardwareProfile) -> Self {
         let cores = hw.logical_cpus.max(1);
-        let (runtime_workers, blocking_threads, peer_limit, concurrent_init, request_window) =
-            match hw.total_ram_mb {
-                0..4096 => (cores.clamp(2, 4), 4, 48, 2, 128),
-                4096..8192 => (cores.clamp(2, 6), (cores * 2).clamp(4, 8), 80, 3, 192),
-                8192..16384 => (cores.clamp(2, 8), (cores * 2).clamp(4, 12), 128, 4, 256),
-                _ => (cores.clamp(4, 8), (cores * 2).clamp(8, 16), 192, 6, 256),
-            };
+        let (runtime_workers, blocking_threads, peer_limit, concurrent_init) = match hw.total_ram_mb
+        {
+            0..4096 => (cores.clamp(2, 4), 4, 48, 2),
+            4096..8192 => (cores.clamp(2, 6), (cores * 2).clamp(4, 8), 80, 3),
+            8192..16384 => (cores.clamp(2, 8), (cores * 2).clamp(4, 12), 128, 4),
+            _ => (cores.clamp(4, 8), (cores * 2).clamp(8, 16), 192, 6),
+        };
         Self {
             runtime_workers,
             blocking_threads,
             peer_limit,
             concurrent_init,
-            request_window,
             connect_timeout_secs: 3,
             read_write_timeout_secs: 10,
         }
@@ -78,7 +76,7 @@ pub fn probe_hardware() -> HardwareProfile {
 mod tests {
     use super::*;
 
-    fn shape(cores: usize, ram_mb: u64) -> (usize, usize, usize, usize, usize) {
+    fn shape(cores: usize, ram_mb: u64) -> (usize, usize, usize, usize) {
         let profile = TuningProfile::from_hardware(&HardwareProfile {
             logical_cpus: cores,
             total_ram_mb: ram_mb,
@@ -90,23 +88,22 @@ mod tests {
             profile.blocking_threads,
             profile.peer_limit,
             profile.concurrent_init,
-            profile.request_window,
         )
     }
 
     #[test]
     fn profile_matches_hardware_table() {
         let cases = [
-            ((2, 2048), (2, 4, 48, 2, 128)),
-            ((4, 4096), (4, 8, 80, 3, 192)),
-            ((4, 8192), (4, 8, 128, 4, 256)),
-            ((16, 16383), (8, 12, 128, 4, 256)),
-            ((16, 16384), (8, 16, 192, 6, 256)),
-            ((2, 16384), (4, 8, 192, 6, 256)),
-            ((32, 65536), (8, 16, 192, 6, 256)),
-            ((1, 1024), (2, 4, 48, 2, 128)),
-            ((0, 0), (2, 4, 48, 2, 128)),
-            ((256, 1_048_576), (8, 16, 192, 6, 256)),
+            ((2, 2048), (2, 4, 48, 2)),
+            ((4, 4096), (4, 8, 80, 3)),
+            ((4, 8192), (4, 8, 128, 4)),
+            ((16, 16383), (8, 12, 128, 4)),
+            ((16, 16384), (8, 16, 192, 6)),
+            ((2, 16384), (4, 8, 192, 6)),
+            ((32, 65536), (8, 16, 192, 6)),
+            ((1, 1024), (2, 4, 48, 2)),
+            ((0, 0), (2, 4, 48, 2)),
+            ((256, 1_048_576), (8, 16, 192, 6)),
         ];
         for ((cores, ram), expected) in cases {
             assert_eq!(shape(cores, ram), expected, "cores={cores} ram={ram}");
@@ -115,12 +112,12 @@ mod tests {
 
     #[test]
     fn memory_boundaries_switch_rows() {
-        assert_eq!(shape(4, 4095), (4, 4, 48, 2, 128));
-        assert_eq!(shape(4, 4096), (4, 8, 80, 3, 192));
-        assert_eq!(shape(4, 8191), (4, 8, 80, 3, 192));
-        assert_eq!(shape(4, 8192), (4, 8, 128, 4, 256));
-        assert_eq!(shape(4, 16383), (4, 8, 128, 4, 256));
-        assert_eq!(shape(4, 16384), (4, 8, 192, 6, 256));
+        assert_eq!(shape(4, 4095), (4, 4, 48, 2));
+        assert_eq!(shape(4, 4096), (4, 8, 80, 3));
+        assert_eq!(shape(4, 8191), (4, 8, 80, 3));
+        assert_eq!(shape(4, 8192), (4, 8, 128, 4));
+        assert_eq!(shape(4, 16383), (4, 8, 128, 4));
+        assert_eq!(shape(4, 16384), (4, 8, 192, 6));
     }
 
     #[test]

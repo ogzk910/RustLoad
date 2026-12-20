@@ -11,9 +11,12 @@ use crate::brand;
 use crate::chrome::{self, TITLEBAR_H, TitleBarOptions};
 use crate::format::{
     format_bytes, format_eta, format_percent, format_speed_parts, plural_loads, plural_peers,
+    sanitize_folder_name,
 };
 use crate::icons::{self, Icon};
-use crate::model::{Banner, EngineSnapshot, FatalError, LoadState, TorrentStatus, TorrentView};
+use crate::model::{
+    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, TorrentStatus, TorrentView,
+};
 use crate::rail::{self, RailStyle};
 use crate::theme::{self, FontWeight, Palette, ThemeMode};
 
@@ -42,6 +45,9 @@ pub enum UiAction {
         info_hash: String,
         delete_files: bool,
     },
+    ChooseAddFolder,
+    ConfirmAdd,
+    CancelAdd,
     CloseModal,
     DismissBanner,
     ToggleTheme,
@@ -610,6 +616,15 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     ui.painter().rect_filled(area, 0.0, pal.bg);
     chrome::handle_resize_edges(&ctx, area, true);
 
+    if let Some(pending) = state.snapshot.pending_add.clone() {
+        let mut ignored = Vec::new();
+        ui.add_enabled_ui(false, |ui| {
+            draw_shell(ui, state, &pal, area, &mut ignored);
+        });
+        draw_add_modal(&ctx, &pal, area, &pending, &mut actions);
+        return actions;
+    }
+
     if let Some(hash) = state.modal.clone()
         && !state.snapshot.torrents.iter().any(|t| t.info_hash == hash)
     {
@@ -971,7 +986,7 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     text_node(
         ui,
         sub_rect,
-        "Загрузка начнётся сразу, папка уже выбрана",
+        "Спросим, куда сохранить файлы, и начнём загрузку",
         theme::font(FontWeight::Regular, 14.0),
         pal.text_secondary,
         Align2::CENTER_CENTER,
@@ -1694,6 +1709,344 @@ fn draw_row(
     );
 }
 
+fn destination_field_id(ui: &Ui, rect: Rect) -> Id {
+    ui.scope_id().with((
+        "destination-field",
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+    ))
+}
+
+fn destination_field(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Palette) -> bool {
+    let enabled = ui.is_enabled();
+    let label = "Изменить папку назначения";
+    let id = destination_field_id(ui, rect);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let mut response = ui.interact(rect, id, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let fill = blend(
+        pal.surface,
+        pal.surface_hover,
+        hover_t.max(if pressed { 1.0 } else { 0.0 }),
+    );
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(11),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(16.0, 16.0));
+    icons::paint(ui.painter(), Icon::Folder, icon_rect, pal.text_secondary);
+
+    let action_font = theme::font(FontWeight::Regular, 13.0);
+    let action = "Изменить";
+    let action_w = ui
+        .painter()
+        .layout_no_wrap(action.to_owned(), action_font.clone(), pal.text_secondary)
+        .size()
+        .x;
+    let action_rect = Rect::from_min_max(
+        pos2(rect.right() - 14.0 - action_w, rect.top()),
+        pos2(rect.right() - 14.0, rect.bottom()),
+    );
+    ui.painter().text(
+        action_rect.center(),
+        Align2::CENTER_CENTER,
+        action,
+        action_font,
+        if hovered {
+            pal.text
+        } else {
+            pal.text_secondary
+        },
+    );
+
+    let text_rect = Rect::from_min_max(
+        pos2(rect.left() + 36.0, rect.top()),
+        pos2(action_rect.left() - 12.0, rect.bottom()),
+    );
+    let path_font = theme::font(FontWeight::Regular, 14.0);
+    let display = elide(ui, short, &path_font, pal.text, text_rect.width());
+    ui.painter().text(
+        pos2(text_rect.left(), text_rect.center().y),
+        Align2::LEFT_CENTER,
+        display,
+        path_font,
+        pal.text,
+    );
+
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.on_hover_text(format!("{full_path}\nВыбрать другую папку"));
+    activated
+}
+
+enum AddModalResult {
+    Cancel,
+    ChooseFolder,
+    Confirm,
+}
+
+fn draw_add_modal(
+    ctx: &egui::Context,
+    pal: &Palette,
+    area: Rect,
+    pending: &PendingAddView,
+    actions: &mut Vec<UiAction>,
+) {
+    let count = pending.names.len();
+    let card_w = 520.0;
+    let card_h = if pending.error.is_some() {
+        328.0
+    } else {
+        300.0
+    };
+    let card_pos = pos2(
+        (area.center().x - card_w / 2.0).round(),
+        (area.center().y - card_h / 2.0).round(),
+    );
+    let card_rect = Rect::from_min_size(card_pos, vec2(card_w, card_h));
+    let mut result: Option<AddModalResult> = None;
+    let mut backdrop_clicked = false;
+
+    Area::new(Id::unique("rustload-add-modal"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (screen_rect, backdrop) = ui.allocate_exact_size(area.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect(
+                card_rect,
+                CornerRadius::same(18),
+                pal.surface,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Inside,
+            );
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
+
+            let title_rect =
+                Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 28.0));
+            text_node(
+                ui,
+                title_rect,
+                "Куда сохранить?",
+                theme::font(FontWeight::SemiBold, 20.0),
+                pal.text,
+                Align2::LEFT_CENTER,
+                Some(title_rect.width()),
+                None,
+            );
+
+            let first = pending
+                .names
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Торрент");
+            let meta = if count <= 1 {
+                format!("{first} · {}", format_bytes(pending.total_bytes))
+            } else {
+                format!(
+                    "{first} и ещё {} · {}",
+                    count - 1,
+                    format_bytes(pending.total_bytes)
+                )
+            };
+            let meta_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 36.0),
+                pos2(inner.right(), inner.top() + 56.0),
+            );
+            text_node(
+                ui,
+                meta_rect,
+                &meta,
+                theme::font(FontWeight::Mono, 13.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(meta_rect.width()),
+                Some(&meta),
+            );
+
+            let label_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 76.0),
+                pos2(inner.right(), inner.top() + 96.0),
+            );
+            text_node(
+                ui,
+                label_rect,
+                "Папка назначения",
+                theme::font(FontWeight::Regular, 13.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(label_rect.width()),
+                None,
+            );
+
+            let field_top = inner.top() + 100.0;
+            let field_rect = Rect::from_min_max(
+                pos2(inner.left(), field_top),
+                pos2(inner.right(), field_top + 44.0),
+            );
+            let full = pending.folder.display().to_string();
+            let short = short_path(&pending.folder);
+            if destination_field(ui, field_rect, &short, &full, pal) {
+                result = Some(AddModalResult::ChooseFolder);
+            }
+
+            let preview_top = field_rect.bottom() + 8.0;
+            let preview_bottom = preview_top + 20.0;
+            if count <= 1 {
+                let prefix = "Файлы попадут в";
+                let prefix_font = theme::font(FontWeight::Regular, 13.0);
+                let prefix_w = ui
+                    .painter()
+                    .layout_no_wrap(prefix.to_owned(), prefix_font.clone(), pal.text_muted)
+                    .size()
+                    .x;
+                let prefix_rect = Rect::from_min_max(
+                    pos2(inner.left(), preview_top),
+                    pos2(inner.left() + prefix_w, preview_bottom),
+                );
+                text_node(
+                    ui,
+                    prefix_rect,
+                    prefix,
+                    prefix_font,
+                    pal.text_muted,
+                    Align2::LEFT_CENTER,
+                    None,
+                    None,
+                );
+                let target = pending
+                    .folder
+                    .join(sanitize_folder_name(first))
+                    .display()
+                    .to_string();
+                let path_rect = Rect::from_min_max(
+                    pos2(prefix_rect.right() + 8.0, preview_top),
+                    pos2(inner.right(), preview_bottom),
+                );
+                text_node(
+                    ui,
+                    path_rect,
+                    &target,
+                    theme::font(FontWeight::Mono, 13.0),
+                    pal.text_secondary,
+                    Align2::LEFT_CENTER,
+                    Some(path_rect.width()),
+                    Some(&target),
+                );
+            } else {
+                let preview_rect = Rect::from_min_max(
+                    pos2(inner.left(), preview_top),
+                    pos2(inner.right(), preview_bottom),
+                );
+                text_node(
+                    ui,
+                    preview_rect,
+                    "Каждый торрент получит отдельную папку внутри выбранной",
+                    theme::font(FontWeight::Regular, 13.0),
+                    pal.text_muted,
+                    Align2::LEFT_CENTER,
+                    Some(preview_rect.width()),
+                    None,
+                );
+            }
+
+            if let Some(error) = &pending.error {
+                let error_top = preview_bottom + 8.0;
+                let error_rect = Rect::from_min_max(
+                    pos2(inner.left(), error_top),
+                    pos2(inner.right(), error_top + 20.0),
+                );
+                text_node(
+                    ui,
+                    error_rect,
+                    error,
+                    theme::font(FontWeight::Regular, 13.0),
+                    pal.danger,
+                    Align2::LEFT_CENTER,
+                    Some(error_rect.width()),
+                    None,
+                );
+            }
+
+            let btn_y = inner.bottom() - 44.0;
+            let w_load = button_width(ui, "Скачать", ButtonKind::Primary);
+            let w_cancel = button_width(ui, "Отмена", ButtonKind::Quiet);
+            let load_rect =
+                Rect::from_min_size(pos2(inner.right() - w_load, btn_y), vec2(w_load, 44.0));
+            let cancel_rect = Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
+
+            let cancel_id = text_button_id(ui, "Отмена", cancel_rect);
+            let load_id = text_button_id(ui, "Скачать", load_rect);
+            let field_id = destination_field_id(ui, field_rect);
+            let any_focus = ui.ctx().memory(|mem| {
+                mem.has_focus(cancel_id) || mem.has_focus(load_id) || mem.has_focus(field_id)
+            });
+            if !any_focus {
+                ui.ctx().memory_mut(|mem| mem.request_focus(load_id));
+            }
+
+            if text_button(ui, cancel_rect, "Отмена", ButtonKind::Quiet, pal) {
+                result = Some(AddModalResult::Cancel);
+            }
+            if text_button(ui, load_rect, "Скачать", ButtonKind::Primary, pal) {
+                result = Some(AddModalResult::Confirm);
+            }
+
+            if backdrop.clicked() {
+                let pos = ui.input(|i| i.pointer.interact_pos());
+                let inside_card = pos.is_some_and(|p| card_rect.contains(p));
+                if !inside_card {
+                    backdrop_clicked = true;
+                }
+            }
+        });
+
+    if result.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        result = Some(AddModalResult::Cancel);
+    }
+    if result.is_none() && backdrop_clicked {
+        result = Some(AddModalResult::Cancel);
+    }
+
+    match result {
+        Some(AddModalResult::Cancel) => actions.push(UiAction::CancelAdd),
+        Some(AddModalResult::ChooseFolder) => actions.push(UiAction::ChooseAddFolder),
+        Some(AddModalResult::Confirm) => actions.push(UiAction::ConfirmAdd),
+        None => {}
+    }
+}
+
 enum ModalResult {
     Cancel,
     Keep,
@@ -1708,7 +2061,7 @@ fn draw_modal(
     row: &TorrentView,
     actions: &mut Vec<UiAction>,
 ) {
-    let card_size = vec2(500.0, 236.0);
+    let card_size = vec2(520.0, 236.0);
     let card_pos = pos2(
         (area.center().x - card_size.x / 2.0).round(),
         (area.center().y - card_size.y / 2.0).round(),
@@ -1950,6 +2303,7 @@ mod tests {
         EngineSnapshot {
             load: LoadState::Ready,
             torrents,
+            pending_add: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
@@ -2244,6 +2598,62 @@ mod tests {
         assert_eq!(h.state().ui.modal, None);
     }
 
+    fn pending_single() -> PendingAddView {
+        PendingAddView {
+            names: vec!["debian-13.1.0-amd64-netinst.iso".to_owned()],
+            total_bytes: 690 * 1024 * 1024,
+            folder: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn add_prompt_flow_and_escape() {
+        let mut snapshot = base_snapshot(Vec::new());
+        snapshot.pending_add = Some(pending_single());
+        let mut h = harness(UiState::new(snapshot, ThemeMode::Dark), (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Куда сохранить?");
+        h.get_by_label("debian-13.1.0-amd64-netinst.iso · 690 МБ");
+        h.get_by_label("Папка назначения");
+        h.get_by_label("Файлы попадут в");
+        h.get_by_label(r"C:\Users\Maxim\Downloads\RustLoad\debian-13.1.0-amd64-netinst.iso");
+
+        h.get_by_label("Открыть .torrent").click();
+        h.run();
+        let actions = take_actions(&mut h);
+        assert!(!actions.contains(&UiAction::OpenFileDialog), "{actions:?}");
+
+        h.get_by_label("Изменить папку назначения").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::ChooseAddFolder));
+
+        h.get_by_label("Отмена").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CancelAdd));
+
+        h.get_by_label("Скачать").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::ConfirmAdd));
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CancelAdd));
+
+        let mut multi = base_snapshot(Vec::new());
+        multi.pending_add = Some(PendingAddView {
+            names: vec!["Первый".to_owned(), "Второй".to_owned()],
+            total_bytes: 2 * 1024 * 1024 * 1024,
+            folder: PathBuf::from(r"D:\Downloads"),
+            error: Some("Папка недоступна для записи: нет доступа".to_owned()),
+        });
+        let mut h = harness(UiState::new(multi, ThemeMode::Light), (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Первый и ещё 1 · 2,0 ГБ");
+        h.get_by_label("Каждый торрент получит отдельную папку внутри выбранной");
+        h.get_by_label("Папка недоступна для записи: нет доступа");
+    }
+
     #[test]
     fn banner_fatal_restoring_and_theme() {
         let mut snapshot = base_snapshot(vec![downloading_row()]);
@@ -2367,6 +2777,20 @@ mod tests {
         let mut h = harness(state, (1000.0, 680.0));
         h.run();
         h.snapshot("app-modal-dark");
+        results.extend_harness(&mut h);
+
+        let mut add_dark = base_snapshot(Vec::new());
+        add_dark.pending_add = Some(pending_single());
+        let mut h = harness(UiState::new(add_dark, ThemeMode::Dark), (1000.0, 680.0));
+        h.run();
+        h.snapshot("app-add-dark");
+        results.extend_harness(&mut h);
+
+        let mut add_light = base_snapshot(Vec::new());
+        add_light.pending_add = Some(pending_single());
+        let mut h = harness(UiState::new(add_light, ThemeMode::Light), (1000.0, 680.0));
+        h.run();
+        h.snapshot("app-add-light");
         results.extend_harness(&mut h);
         results.unwrap();
     }

@@ -112,6 +112,14 @@ pub struct FatalError {
     pub can_change_folder: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAddView {
+    pub names: Vec<String>,
+    pub total_bytes: u64,
+    pub folder: PathBuf,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoadState {
     #[default]
@@ -123,6 +131,7 @@ pub enum LoadState {
 pub struct EngineSnapshot {
     pub load: LoadState,
     pub torrents: Vec<TorrentView>,
+    pub pending_add: Option<PendingAddView>,
     pub banner: Option<Banner>,
     pub fatal: Option<FatalError>,
     pub download_dir: PathBuf,
@@ -135,6 +144,7 @@ impl Default for EngineSnapshot {
         Self {
             load: LoadState::Restoring,
             torrents: Vec::new(),
+            pending_add: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::new(),
@@ -228,6 +238,7 @@ mod tests {
                 view("e", TorrentStatus::Completed, 999),
                 view("f", TorrentStatus::Error("x".into()), 999),
             ],
+            pending_add: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::from("C:/Downloads"),

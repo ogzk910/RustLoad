@@ -190,6 +190,21 @@ impl RustLoadApp {
                     self.set_default_folder(dir, ctx);
                 }
             }
+            UiAction::ChooseAddFolder => {
+                let start = self
+                    .ui
+                    .snapshot
+                    .pending_add
+                    .as_ref()
+                    .map(|pending| pending.folder.clone())
+                    .filter(|dir| dir.is_dir())
+                    .unwrap_or_else(|| self.last_dialog_dir.clone());
+                if let Some(dir) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+                    self.handle.send(EngineCommand::SetPendingFolder(dir));
+                }
+            }
+            UiAction::ConfirmAdd => self.handle.send(EngineCommand::ConfirmAdd),
+            UiAction::CancelAdd => self.handle.send(EngineCommand::CancelAdd),
             UiAction::Pause(hash) => self.handle.send(EngineCommand::Pause(hash)),
             UiAction::Resume(hash) => self.handle.send(EngineCommand::Resume(hash)),
             UiAction::Retry(hash) => self.handle.send(EngineCommand::Retry(hash)),
