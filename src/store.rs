@@ -24,6 +24,8 @@ pub struct TorrentRecord {
     pub torrent_file: String,
     pub paused: bool,
     pub had_error: bool,
+    #[serde(default)]
+    pub download_root: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -51,7 +53,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             })?;
         } else {
             let _ = fs::remove_file(&tmp);
-            return Err(first_err).with_context(|| format!("не удалось заменить {}", path.display()));
+            return Err(first_err)
+                .with_context(|| format!("не удалось заменить {}", path.display()));
         }
     }
     Ok(())
@@ -124,11 +127,16 @@ pub fn cache_torrent(data_dir: &Path, info_hash: &str, bytes: &[u8]) -> Result<S
         bail!("некорректный info hash");
     }
     let relative = format!("torrents/{info_hash}.torrent");
-    atomic_write(&data_dir.join("torrents").join(format!("{info_hash}.torrent")), bytes)?;
+    atomic_write(
+        &data_dir
+            .join("torrents")
+            .join(format!("{info_hash}.torrent")),
+        bytes,
+    )?;
     Ok(relative)
 }
 
-pub fn read_cached_torrent(data_dir: &Path, record: &TorrentRecord) -> Result<Vec<u8>> {
+fn cached_torrent_path(data_dir: &Path, record: &TorrentRecord) -> Result<PathBuf> {
     let rel = Path::new(&record.torrent_file);
     if rel.is_absolute() {
         bail!("путь к кэшу торрента должен быть относительным");
@@ -148,8 +156,21 @@ pub fn read_cached_torrent(data_dir: &Path, record: &TorrentRecord) -> Result<Ve
     if normal_count != 2 {
         bail!("некорректный путь к кэшу торрента");
     }
-    let path = data_dir.join(rel);
+    Ok(data_dir.join(rel))
+}
+
+pub fn read_cached_torrent(data_dir: &Path, record: &TorrentRecord) -> Result<Vec<u8>> {
+    let path = cached_torrent_path(data_dir, record)?;
     fs::read(&path).with_context(|| format!("не удалось прочитать {}", path.display()))
+}
+
+pub fn remove_cached_torrent(data_dir: &Path, record: &TorrentRecord) -> Result<()> {
+    let path = cached_torrent_path(data_dir, record)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("не удалось удалить {}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +188,7 @@ mod tests {
             torrent_file: format!("torrents/{info_hash}.torrent"),
             paused: false,
             had_error: false,
+            download_root: None,
         }
     }
 
@@ -233,5 +255,23 @@ mod tests {
             ..record("abc123", "test")
         };
         assert!(read_cached_torrent(tmp.path(), &absolute).is_err());
+
+        let removable = TorrentRecord {
+            torrent_file: "torrents/abc123.torrent".to_owned(),
+            ..record("abc123", "test")
+        };
+        remove_cached_torrent(tmp.path(), &removable).unwrap();
+        assert!(!tmp.join("torrents").join("abc123.torrent").exists());
+
+        let evil_cache = TorrentRecord {
+            torrent_file: "../evil.torrent".to_owned(),
+            ..record("abc123", "test")
+        };
+        write_file(&tmp.join("evil.torrent"), b"do not delete");
+        assert!(remove_cached_torrent(tmp.path(), &evil_cache).is_err());
+        assert_eq!(
+            fs::read(tmp.join("evil.torrent")).unwrap(),
+            b"do not delete"
+        );
     }
 }

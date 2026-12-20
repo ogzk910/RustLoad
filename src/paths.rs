@@ -86,12 +86,14 @@ pub fn validate_writable_dir(dir: &Path) -> Result<()> {
     if dir.exists() && !dir.is_dir() {
         bail!("путь занят файлом, а не папкой");
     }
-    fs::create_dir_all(dir).with_context(|| format!("не удалось создать папку {}", dir.display()))?;
+    fs::create_dir_all(dir)
+        .with_context(|| format!("не удалось создать папку {}", dir.display()))?;
     if !dir.is_dir() {
         bail!("путь не является папкой");
     }
     let probe = probe_file(dir);
-    fs::write(&probe, b"ok").with_context(|| format!("нет доступа на запись в {}", dir.display()))?;
+    fs::write(&probe, b"ok")
+        .with_context(|| format!("нет доступа на запись в {}", dir.display()))?;
     let _ = fs::remove_file(&probe);
     Ok(())
 }

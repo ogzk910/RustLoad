@@ -168,9 +168,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join("rustload-tests")
-            .join(format!("{}-{}-{}", tag, std::process::id(), unique_suffix()));
+        let dir = std::env::temp_dir().join("rustload-tests").join(format!(
+            "{}-{}-{}",
+            tag,
+            std::process::id(),
+            unique_suffix()
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

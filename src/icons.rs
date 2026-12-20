@@ -110,7 +110,8 @@ fn crescent_points() -> Vec<Pos2> {
 pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
     let m = mapper(rect);
     let stroke = Stroke::new(1.5, color);
-    let points = |list: &[(f32, f32)]| -> Vec<Pos2> { list.iter().map(|&(x, y)| m(x, y)).collect() };
+    let points =
+        |list: &[(f32, f32)]| -> Vec<Pos2> { list.iter().map(|&(x, y)| m(x, y)).collect() };
 
     match icon {
         Icon::Folder => {
@@ -146,7 +147,10 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             for i in 0..8 {
                 let a = TAU * i as f32 / 8.0;
                 let dir = vec2(a.cos(), a.sin());
-                painter.line_segment([center + dir * 4.0 * unit, center + dir * 6.3 * unit], stroke);
+                painter.line_segment(
+                    [center + dir * 4.0 * unit, center + dir * 6.3 * unit],
+                    stroke,
+                );
             }
         }
         Icon::Moon => {

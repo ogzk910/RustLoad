@@ -63,7 +63,11 @@ impl UiState {
 
 pub(crate) fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let lerp = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgba_unmultiplied(
         lerp(a.r(), b.r()),
         lerp(a.g(), b.g()),
@@ -190,12 +194,9 @@ pub(crate) fn wrapped_node(
     };
     ui.painter().galley(pos, galley, color);
     let rect = Rect::from_min_size(pos, size);
-    let id = ui.scope_id().with((
-        "wrapped-node",
-        text,
-        pos.x.to_bits(),
-        pos.y.to_bits(),
-    ));
+    let id = ui
+        .scope_id()
+        .with(("wrapped-node", text, pos.x.to_bits(), pos.y.to_bits()));
     let response = ui.interact(rect, id, Sense::hover());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, text));
@@ -247,7 +248,13 @@ fn text_button_id(ui: &Ui, label: &str, rect: Rect) -> Id {
     ))
 }
 
-pub(crate) fn text_button(ui: &mut Ui, rect: Rect, label: &str, kind: ButtonKind, pal: &Palette) -> bool {
+pub(crate) fn text_button(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    kind: ButtonKind,
+    pal: &Palette,
+) -> bool {
     let enabled = ui.is_enabled();
     let id = text_button_id(ui, label, rect);
     let sense = if enabled {
@@ -416,20 +423,12 @@ pub(crate) fn icon_button(
     activated
 }
 
-fn folder_button(
-    ui: &mut Ui,
-    rect: Rect,
-    short: &str,
-    full_path: &str,
-    pal: &Palette,
-) -> bool {
+fn folder_button(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Palette) -> bool {
     let enabled = ui.is_enabled();
     let label = format!("Сохранять в: {short}");
-    let id = ui.scope_id().with((
-        "folder-btn",
-        rect.left().to_bits(),
-        rect.top().to_bits(),
-    ));
+    let id = ui
+        .scope_id()
+        .with(("folder-btn", rect.left().to_bits(), rect.top().to_bits()));
     let sense = if enabled {
         Sense::click()
     } else {
@@ -461,7 +460,8 @@ fn folder_button(
             StrokeKind::Outside,
         );
     }
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(16.0, 16.0));
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(16.0, 16.0));
     icons::paint(ui.painter(), Icon::Folder, icon_rect, pal.text_secondary);
     let text_rect = Rect::from_min_max(
         pos2(rect.left() + 36.0, rect.top()),
@@ -493,9 +493,7 @@ fn folder_button(
         response = response.on_hover_cursor(CursorIcon::PointingHand);
     }
     let accessible_label = label.clone();
-    response.widget_info(|| {
-        WidgetInfo::labeled(Role::Button, enabled, accessible_label.clone())
-    });
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible_label.clone()));
     response.on_hover_text(format!("{full_path}\nИзменить папку загрузки"));
     activated
 }
@@ -512,25 +510,18 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     ui.painter().rect_filled(area, 0.0, pal.bg);
 
     if let Some(hash) = state.modal.clone()
-        && !state
-            .snapshot
-            .torrents
-            .iter()
-            .any(|t| t.info_hash == hash)
+        && !state.snapshot.torrents.iter().any(|t| t.info_hash == hash)
     {
         state.modal = None;
     }
-    let modal_row = state
-        .modal
-        .as_ref()
-        .and_then(|hash| {
-            state
-                .snapshot
-                .torrents
-                .iter()
-                .find(|t| &t.info_hash == hash)
-                .cloned()
-        });
+    let modal_row = state.modal.as_ref().and_then(|hash| {
+        state
+            .snapshot
+            .torrents
+            .iter()
+            .find(|t| &t.info_hash == hash)
+            .cloned()
+    });
 
     if let Some(row) = modal_row {
         let mut ignored = Vec::new();
@@ -672,10 +663,8 @@ fn draw_shell(
 
     let mut content_top = header_bottom + 16.0;
     if let Some(banner) = &banner {
-        let banner_rect = Rect::from_min_max(
-            pos2(left, content_top),
-            pos2(right, content_top + 48.0),
-        );
+        let banner_rect =
+            Rect::from_min_max(pos2(left, content_top), pos2(right, content_top + 48.0));
         ui.painter().rect(
             banner_rect,
             CornerRadius::same(12),
@@ -695,7 +684,10 @@ fn draw_shell(
         icons::paint(ui.painter(), Icon::Alert, icon_rect, icon_color);
 
         let close_rect = Rect::from_min_size(
-            pos2(banner_rect.right() - 8.0 - ICON_BTN, banner_rect.center().y - 20.0),
+            pos2(
+                banner_rect.right() - 8.0 - ICON_BTN,
+                banner_rect.center().y - 20.0,
+            ),
             vec2(ICON_BTN, ICON_BTN),
         );
         let text_rect = Rect::from_min_max(
@@ -821,11 +813,18 @@ fn draw_fatal(
     let start_x = cx - total_btn_w / 2.0;
     if fatal.can_change_folder {
         let change_rect = Rect::from_min_size(pos2(start_x, btn_y), vec2(change_w, btn_h));
-        if text_button(ui, change_rect, "Изменить папку", ButtonKind::Secondary, pal) {
+        if text_button(
+            ui,
+            change_rect,
+            "Изменить папку",
+            ButtonKind::Secondary,
+            pal,
+        ) {
             actions.push(UiAction::ChooseFolderForFatal);
         }
     }
-    let retry_rect = Rect::from_min_size(pos2(start_x + change_w + gap, btn_y), vec2(retry_w, btn_h));
+    let retry_rect =
+        Rect::from_min_size(pos2(start_x + change_w + gap, btn_y), vec2(retry_w, btn_h));
     if text_button(ui, retry_rect, "Повторить", ButtonKind::Primary, pal) {
         actions.push(UiAction::RetryStartup);
     }
@@ -847,7 +846,10 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
         Some(content.width()),
         None,
     );
-    let sub_rect = Rect::from_center_size(pos2(cx, top + 32.0 + 12.0 + 10.0), vec2(content.width(), 20.0));
+    let sub_rect = Rect::from_center_size(
+        pos2(cx, top + 32.0 + 12.0 + 10.0),
+        vec2(content.width(), 20.0),
+    );
     text_node(
         ui,
         sub_rect,
@@ -886,7 +888,12 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
             tick: pal.bg,
         }
     };
-    rail::paint(ui.painter(), rail_rect, if dragging { 1.0 } else { 0.5 }, style);
+    rail::paint(
+        ui.painter(),
+        rail_rect,
+        if dragging { 1.0 } else { 0.5 },
+        style,
+    );
 }
 
 fn draw_list(
@@ -947,8 +954,7 @@ fn draw_list(
                 ui.spacing_mut().item_spacing.y = 12.0;
                 let width = ui.available_width();
                 for view in &rows {
-                    let (row_rect, _) =
-                        ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
+                    let (row_rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
                     let is_highlight = highlight == Some(view.info_hash.as_str());
                     draw_row(ui, row_rect, view, is_highlight, pal, actions, modal);
                 }
@@ -1179,9 +1185,7 @@ fn draw_row(
     let hash = view.info_hash.clone();
     let mut buttons: Vec<(Icon, &'static str, RowAction)> = Vec::new();
     match &view.status {
-        TorrentStatus::Downloading
-        | TorrentStatus::SearchingPeers
-        | TorrentStatus::Connecting => {
+        TorrentStatus::Downloading | TorrentStatus::SearchingPeers | TorrentStatus::Connecting => {
             buttons.push((Icon::Pause, "Пауза", RowAction::Pause(hash.clone())));
             if view.folder_exists {
                 buttons.push((
@@ -1190,7 +1194,11 @@ fn draw_row(
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((Icon::Close, "Убрать загрузку", RowAction::Remove(hash.clone())));
+            buttons.push((
+                Icon::Close,
+                "Убрать загрузку",
+                RowAction::Remove(hash.clone()),
+            ));
         }
         TorrentStatus::Paused => {
             buttons.push((Icon::Play, "Продолжить", RowAction::Resume(hash.clone())));
@@ -1201,7 +1209,11 @@ fn draw_row(
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((Icon::Close, "Убрать загрузку", RowAction::Remove(hash.clone())));
+            buttons.push((
+                Icon::Close,
+                "Убрать загрузку",
+                RowAction::Remove(hash.clone()),
+            ));
         }
         TorrentStatus::Completed => {
             if view.folder_exists {
@@ -1211,7 +1223,11 @@ fn draw_row(
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((Icon::Close, "Убрать загрузку", RowAction::Remove(hash.clone())));
+            buttons.push((
+                Icon::Close,
+                "Убрать загрузку",
+                RowAction::Remove(hash.clone()),
+            ));
         }
         TorrentStatus::Error(_) => {
             buttons.push((Icon::Retry, "Повторить", RowAction::Retry(hash.clone())));
@@ -1222,7 +1238,11 @@ fn draw_row(
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((Icon::Close, "Убрать загрузку", RowAction::Remove(hash.clone())));
+            buttons.push((
+                Icon::Close,
+                "Убрать загрузку",
+                RowAction::Remove(hash.clone()),
+            ));
         }
     }
 
@@ -1465,13 +1485,11 @@ fn draw_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        Banner, EngineSnapshot, FatalError, LoadState, TorrentStatus, TorrentView,
-    };
+    use crate::model::{Banner, EngineSnapshot, FatalError, LoadState, TorrentStatus, TorrentView};
     use crate::theme::{self, ThemeMode};
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use std::path::PathBuf;
 
     struct TestState {
@@ -1667,7 +1685,10 @@ mod tests {
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::Retry("e".to_owned())));
 
-        h.query_all_by_label("Открыть папку").next().unwrap().click();
+        h.query_all_by_label("Открыть папку")
+            .next()
+            .unwrap()
+            .click();
         h.run();
         let actions = take_actions(&mut h);
         assert!(
@@ -1679,7 +1700,10 @@ mod tests {
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::ToggleTheme));
 
-        h.query_all_by_label("Убрать загрузку").next().unwrap().click();
+        h.query_all_by_label("Убрать загрузку")
+            .next()
+            .unwrap()
+            .click();
         h.run();
         assert_eq!(h.state().ui.modal.as_deref(), Some("a"));
     }
@@ -1773,7 +1797,10 @@ mod tests {
         h.run();
         h.get_by_label("Папка загрузок недоступна");
         h.get_by_label("Нет доступа на запись");
-        assert!(h.query_by_label("debian-13.1.0-amd64-netinst.iso").is_none());
+        assert!(
+            h.query_by_label("debian-13.1.0-amd64-netinst.iso")
+                .is_none()
+        );
         h.get_by_label("Повторить").click();
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::RetryStartup));

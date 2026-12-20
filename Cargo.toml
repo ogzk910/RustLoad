@@ -20,6 +20,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+getrandom = "0.3"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -33,7 +34,7 @@ tracing-appender = "0.2"
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation", "Win32_UI_Shell"] }
 winreg = "0.56"
 
 [target.'cfg(windows)'.build-dependencies]

@@ -73,7 +73,8 @@ pub fn pack_files(stub: &Path, payload: &Path, out: &Path) -> Result<()> {
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).with_context(|| format!("не удалось создать {}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("не удалось создать {}", parent.display()))?;
     }
     let mut stub_reader = BufReader::new(
         File::open(stub).with_context(|| format!("не удалось открыть {}", stub.display()))?,
@@ -81,7 +82,8 @@ pub fn pack_files(stub: &Path, payload: &Path, out: &Path) -> Result<()> {
     let mut payload_reader = BufReader::new(
         File::open(payload).with_context(|| format!("не удалось открыть {}", payload.display()))?,
     );
-    let out_file = File::create(out).with_context(|| format!("не удалось создать {}", out.display()))?;
+    let out_file =
+        File::create(out).with_context(|| format!("не удалось создать {}", out.display()))?;
     let mut writer = BufWriter::new(out_file);
 
     copy_stream(&mut stub_reader, &mut writer, None)?;
@@ -94,7 +96,8 @@ pub fn pack_files(stub: &Path, payload: &Path, out: &Path) -> Result<()> {
 }
 
 pub fn read_embedded_payload(exe: &Path) -> Result<Vec<u8>> {
-    let mut file = File::open(exe).with_context(|| format!("не удалось открыть {}", exe.display()))?;
+    let mut file =
+        File::open(exe).with_context(|| format!("не удалось открыть {}", exe.display()))?;
     let file_len = file.metadata()?.len();
     if file_len < FOOTER_LEN as u64 {
         bail!("в файле нет данных установщика RustLoad");

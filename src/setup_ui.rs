@@ -32,6 +32,7 @@ pub struct SetupState {
     pub launch: bool,
     pub theme: ThemeMode,
     pub installed_theme: Option<ThemeMode>,
+    pub association_notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +72,8 @@ fn checkbox_row(ui: &mut Ui, rect: Rect, checked: &mut bool, label: &str, pal: &
         .ctx()
         .animate_bool_with_time(id.with("hover"), hovered, 0.12);
 
-    let box_rect = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), vec2(18.0, 18.0));
+    let box_rect =
+        Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), vec2(18.0, 18.0));
     let (fill, border_color) = if *checked {
         (pal.accent_fill, pal.accent_fill)
     } else {
@@ -209,7 +211,8 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
 
             let edit_w = button_width(ui, "Изменить", ButtonKind::Secondary);
             let edit_rect = Rect::from_min_size(pos2(right - edit_w, 230.0), vec2(edit_w, 40.0));
-            let field_rect = Rect::from_min_max(pos2(left, 228.0), pos2(edit_rect.left() - 12.0, 272.0));
+            let field_rect =
+                Rect::from_min_max(pos2(left, 228.0), pos2(edit_rect.left() - 12.0, 272.0));
             ui.painter().rect(
                 field_rect,
                 CornerRadius::same(8),
@@ -248,14 +251,15 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 actions.push(SetupAction::Close);
             }
             let install_w = button_width(ui, "Установить", ButtonKind::Primary);
-            let install_rect = Rect::from_min_size(pos2(right - install_w, button_y), vec2(install_w, 44.0));
+            let install_rect =
+                Rect::from_min_size(pos2(right - install_w, button_y), vec2(install_w, 44.0));
             if text_button(ui, install_rect, "Установить", ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::StartInstall);
             }
 
             let hint_rect = Rect::from_min_max(
-                pos2(left, area.bottom() - 54.0),
-                pos2(right, area.bottom() - 30.0),
+                pos2(left, area.bottom() - 44.0),
+                pos2(right, area.bottom() - 20.0),
             );
             text_node(
                 ui,
@@ -348,10 +352,29 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 Some(&path_text),
             );
             let checkbox_rect = Rect::from_min_size(pos2(left, 220.0), vec2(right - left, 40.0));
-            checkbox_row(ui, checkbox_rect, &mut state.launch, "Запустить RustLoad", &pal);
+            checkbox_row(
+                ui,
+                checkbox_rect,
+                &mut state.launch,
+                "Запустить RustLoad",
+                &pal,
+            );
+
+            if let Some(notice) = &state.association_notice {
+                wrapped_node(
+                    ui,
+                    pos2(left, 270.0),
+                    right - left,
+                    notice,
+                    theme::font(FontWeight::Regular, 13.0),
+                    pal.text_secondary,
+                    false,
+                );
+            }
 
             let close_w = button_width(ui, "Закрыть", ButtonKind::Primary);
-            let close_rect = Rect::from_min_size(pos2(right - close_w, button_y), vec2(close_w, 44.0));
+            let close_rect =
+                Rect::from_min_size(pos2(right - close_w, button_y), vec2(close_w, 44.0));
             if text_button(ui, close_rect, "Закрыть", ButtonKind::Primary, &pal) {
                 actions.push(if state.launch {
                     SetupAction::CloseAndLaunch
@@ -394,7 +417,8 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 actions.push(SetupAction::Close);
             }
             let retry_w = button_width(ui, "Повторить", ButtonKind::Primary);
-            let retry_rect = Rect::from_min_size(pos2(right - retry_w, button_y), vec2(retry_w, 44.0));
+            let retry_rect =
+                Rect::from_min_size(pos2(right - retry_w, button_y), vec2(retry_w, 44.0));
             if text_button(ui, retry_rect, "Повторить", ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::StartInstall);
             }
@@ -426,6 +450,7 @@ mod tests {
             launch: true,
             theme: ThemeMode::Dark,
             installed_theme: None,
+            association_notice: None,
         }
     }
 
@@ -534,6 +559,17 @@ mod tests {
         h.get_by_label("Закрыть").click();
         h.run();
         assert_eq!(take_actions(&mut h), vec![SetupAction::Close]);
+    }
+
+    #[test]
+    fn done_screen_shows_association_notice() {
+        let mut state = choose_state();
+        state.stage = SetupStage::Done;
+        state.association_notice = Some("Windows сохраняет другой обработчик .torrent".to_owned());
+        let mut h = harness(state);
+        h.run();
+        h.get_by_label("RustLoad установлен");
+        h.get_by_label("Windows сохраняет другой обработчик .torrent");
     }
 
     #[test]

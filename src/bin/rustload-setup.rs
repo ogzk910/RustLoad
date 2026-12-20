@@ -10,7 +10,10 @@ use anyhow::Result;
 use eframe::egui;
 
 use rustload::app::theme_from_choice;
-use rustload::install::{InstallLayout, InstallRequest, InstallStep, default_install_dir, install_app};
+use rustload::install::{
+    InstallLayout, InstallRequest, InstallStep, association_user_choice_conflict,
+    default_install_dir, install_app,
+};
 use rustload::payload::{pack_files, read_embedded_payload};
 use rustload::setup_ui::{SetupAction, SetupStage, SetupState, draw_setup};
 use rustload::store::system_theme;
@@ -22,7 +25,11 @@ fn main() -> ExitCode {
             eprintln!("usage: rustload-setup pack <stub> <app> <out>");
             return ExitCode::FAILURE;
         }
-        return match pack_files(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])) {
+        return match pack_files(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("pack failed: {err:#}");
@@ -55,7 +62,11 @@ struct SetupApp {
 }
 
 impl SetupApp {
-    fn new(cc: &eframe::CreationContext<'_>, state: SetupState, payload: Option<Arc<Vec<u8>>>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        state: SetupState,
+        payload: Option<Arc<Vec<u8>>>,
+    ) -> Self {
         rustload::theme::install_fonts(&cc.egui_ctx);
         Self {
             state,
@@ -93,15 +104,10 @@ impl SetupApp {
                     associate,
                 };
                 let layout = InstallLayout::system(&request.install_dir);
-                let result = install_app(
-                    &payload,
-                    &request,
-                    &layout,
-                    &mut |fraction, step| {
-                        let _ = progress_tx.send(InstallEvent::Progress { fraction, step });
-                        ctx_progress.request_repaint();
-                    },
-                );
+                let result = install_app(&payload, &request, &layout, &mut |fraction, step| {
+                    let _ = progress_tx.send(InstallEvent::Progress { fraction, step });
+                    ctx_progress.request_repaint();
+                });
                 let event = match result {
                     Ok(()) => InstallEvent::Done,
                     Err(err) => {
@@ -121,9 +127,8 @@ impl SetupApp {
         match handle {
             Ok(handle) => self.worker = Some(handle),
             Err(err) => {
-                self.state.stage = SetupStage::Failed(format!(
-                    "Не удалось запустить установку: {err}"
-                ));
+                self.state.stage =
+                    SetupStage::Failed(format!("Не удалось запустить установку: {err}"));
             }
         }
     }
@@ -138,6 +143,13 @@ impl SetupApp {
                     }
                     Ok(InstallEvent::Done) => {
                         self.state.stage = SetupStage::Done;
+                        if self.state.associate
+                            && let Some(progid) = association_user_choice_conflict()
+                        {
+                            self.state.association_notice = Some(format!(
+                                "Windows сохраняет другой обработчик .torrent ({progid}). Чтобы открывать торренты в RustLoad, выберите его в «Открыть с помощью» → «Выбрать другое приложение»."
+                            ));
+                        }
                         finished = true;
                     }
                     Ok(InstallEvent::Failed(message)) => {
@@ -192,9 +204,8 @@ impl eframe::App for SetupApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(err) => {
-                            self.state.stage = SetupStage::Failed(format!(
-                                "Не удалось запустить RustLoad: {err}"
-                            ));
+                            self.state.stage =
+                                SetupStage::Failed(format!("Не удалось запустить RustLoad: {err}"));
                         }
                     }
                 }
@@ -223,6 +234,7 @@ fn run_gui() -> Result<()> {
         launch: has_payload,
         theme: theme_from_choice(system_theme()),
         installed_theme: None,
+        association_notice: None,
     };
     let icon = egui::IconData {
         rgba: include_bytes!("../../assets/icon-256.rgba").to_vec(),

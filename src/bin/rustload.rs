@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use eframe::egui;
 use single_instance::SingleInstance;
 use tracing_subscriber::EnvFilter;
 
 use rustload::app::RustLoadApp;
 use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
-use rustload::ipc::{forward_to_running, start_ipc_server};
+use rustload::ipc::{forward_with_retry, start_ipc_server};
 use rustload::paths::Paths;
 use rustload::store::{Config, load_config, save_config, system_theme};
 use rustload::tuning::{TuningProfile, probe_hardware};
@@ -50,8 +50,8 @@ fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Worke
     }
     let appender = tracing_appender::rolling::never(data_dir, "rustload.log");
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,librqbit=warn"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,librqbit=warn"));
     let _ = tracing_subscriber::fmt()
         .with_writer(writer)
         .with_ansi(false)
@@ -62,33 +62,48 @@ fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::Worke
 
 fn run() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args
-        .iter()
-        .any(|arg| arg == "--help" || arg == "-h")
-    {
+    if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
             "RustLoad {}\nОткрывает .torrent и сразу начинает загрузку.\nИспользование: rustload [файл.torrent ...]",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
     }
-    if raw_args
-        .iter()
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
+    if raw_args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("RustLoad {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let initial_paths = torrent_paths_from_args(raw_args);
+    let initial_paths: Vec<PathBuf> = torrent_paths_from_args(raw_args)
+        .into_iter()
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+        .collect();
 
-    let paths = Paths::system()?;
-    std::fs::create_dir_all(&paths.data_dir)
-        .with_context(|| format!("не удалось создать {}", paths.data_dir.display()))?;
-    let _log_guard = init_logging(&paths.data_dir);
+    // ponytail: data dir is validated inside the engine so a broken folder
+    // still opens the window with the full-screen error and "Повторить".
+    let (paths, paths_error) = match Paths::system() {
+        Ok(paths) => (paths, None),
+        Err(err) => {
+            let fallback = std::env::temp_dir().join("RustLoad");
+            (
+                Paths::custom(fallback.clone(), fallback.join("Downloads")),
+                Some(format!("{err:#}")),
+            )
+        }
+    };
+    let _ = std::fs::create_dir_all(&paths.data_dir);
+    let _log_guard = if paths.data_dir.is_dir() {
+        init_logging(&paths.data_dir)
+    } else {
+        None
+    };
+    if let Some(err) = &paths_error {
+        tracing::error!(error = %err, "failed to resolve system paths, using temp fallback");
+    }
 
-    let instance = SingleInstance::new(SINGLE_INSTANCE_ID).context("не удалось проверить второй экземпляр")?;
-    if !instance.is_single() {
-        match forward_to_running(&paths.data_dir, &initial_paths) {
+    let instance = SingleInstance::new(SINGLE_INSTANCE_ID).ok();
+    let is_primary = instance.as_ref().map(|i| i.is_single()).unwrap_or(true);
+    if !is_primary {
+        match forward_with_retry(&paths.data_dir, &initial_paths) {
             Ok(true) => tracing::info!("forwarded launch to running instance"),
             Ok(false) => tracing::warn!("no running instance accepted forwarded launch"),
             Err(err) => tracing::warn!(error = %format!("{err:#}"), "IPC forward failed"),
@@ -114,9 +129,7 @@ fn run() -> Result<()> {
     };
     let config_exists = paths.config_file().is_file();
     let config = load_config(&paths.data_dir, defaults);
-    if !config_exists
-        && let Err(err) = save_config(&paths.data_dir, &config)
-    {
+    if !config_exists && let Err(err) = save_config(&paths.data_dir, &config) {
         tracing::warn!(error = %format!("{err:#}"), "failed to save default config");
     }
 
@@ -193,7 +206,10 @@ mod tests {
         let paths = torrent_paths_from_args(args);
         assert_eq!(
             paths,
-            vec![PathBuf::from(r"C:\Downloads\A.TORRENT"), PathBuf::from(r"D:\b.torrent")]
+            vec![
+                PathBuf::from(r"C:\Downloads\A.TORRENT"),
+                PathBuf::from(r"D:\b.torrent")
+            ]
         );
         assert!(torrent_paths_from_args(Vec::<String>::new()).is_empty());
     }

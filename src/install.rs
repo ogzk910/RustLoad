@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -5,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use winreg::RegKey;
-use winreg::enums::HKEY_CURRENT_USER;
+use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+use winreg::enums::{HKEY_CURRENT_USER, RegType};
+use winreg::{RegKey, RegValue};
 
 use crate::paths::validate_writable_dir;
 
@@ -133,49 +135,186 @@ fn set_string(reg: &RegKey, subkey: &str, name: &str, value: &str) -> Result<()>
     Ok(())
 }
 
-fn previous_torrent_default(classes_root: &str) -> Option<String> {
-    let key = hkcu()
-        .open_subkey(format!("{classes_root}\\.torrent"))
-        .ok()?;
-    key.get_value::<String, _>("").ok()
+fn normalized_path(path: &Path) -> Option<String> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut text = absolute.to_string_lossy().replace('/', "\\").to_lowercase();
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    Some(text)
 }
 
-fn rollback(
-    layout: &InstallLayout,
-    shortcut_created: bool,
-    progid_created: bool,
-    torrent_touched: bool,
-    previous_torrent: Option<&str>,
-    uninstall_touched: bool,
-) {
-    if shortcut_created {
-        let _ = fs::remove_file(&layout.shortcut_path);
+fn protected_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for var in [
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(value));
+        }
     }
-    let reg = hkcu();
-    if progid_created {
-        let _ = reg.delete_subkey_all(format!("{}\\RustLoad.Torrent", layout.classes_root));
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let profile = PathBuf::from(profile);
+        for child in ["Desktop", "Documents", "Downloads", "AppData"] {
+            dirs.push(profile.join(child));
+        }
     }
-    if torrent_touched {
-        match previous_torrent {
-            Some(value) => {
-                let _ = set_default(&reg, &format!("{}\\.torrent", layout.classes_root), value);
-            }
-            None => {
-                let _ = reg.delete_subkey_all(format!("{}\\.torrent", layout.classes_root));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        for child in ["Programs", "Temp"] {
+            dirs.push(local.join(child));
+        }
+    }
+    dirs
+}
+
+pub fn validate_install_dir(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        bail!("укажите папку установки");
+    }
+    if dir.exists() && !dir.is_dir() {
+        bail!("папка установки занята файлом");
+    }
+    let Some(norm) = normalized_path(dir) else {
+        bail!("некорректный путь установки");
+    };
+    if dir.parent().is_none() || norm.len() <= 3 {
+        bail!("выберите папку, а не корень диска");
+    }
+    for protected in protected_dirs() {
+        if normalized_path(&protected).as_deref() == Some(norm.as_str()) {
+            bail!("эта папка защищена. Выберите пустую папку или папку с установленным RustLoad");
+        }
+    }
+    if dir.is_dir() {
+        for entry in
+            fs::read_dir(dir).with_context(|| format!("не удалось прочитать {}", dir.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let owned = matches!(
+                name.as_str(),
+                "rustload.exe" | "rustload.exe.new" | "uninstall.ps1"
+            ) && entry.path().is_file();
+            if !owned {
+                bail!("папка установки должна быть пустой или содержать только RustLoad");
             }
         }
     }
-    if uninstall_touched {
-        let _ = reg.delete_subkey_all(&layout.uninstall_key);
+    Ok(())
+}
+
+fn user_choice_conflict(progid: Option<&str>) -> Option<String> {
+    progid
+        .filter(|value| *value != "RustLoad.Torrent")
+        .map(str::to_owned)
+}
+
+pub fn association_user_choice_conflict() -> Option<String> {
+    let progid = hkcu()
+        .open_subkey(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.torrent\UserChoice",
+        )
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("ProgId").ok());
+    user_choice_conflict(progid.as_deref())
+}
+
+fn notify_shell_association_changed() {
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
     }
 }
 
-struct RollbackFlags {
-    shortcut_created: bool,
-    progid_created: bool,
-    torrent_touched: bool,
-    uninstall_touched: bool,
-    previous_torrent: Option<String>,
+#[derive(Clone, Debug)]
+struct SavedValue {
+    name: String,
+    bytes: Vec<u8>,
+    vtype: RegType,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RegBackup {
+    existed: bool,
+    values: Vec<SavedValue>,
+    subkeys: Vec<(String, RegBackup)>,
+}
+
+fn backup_existing(key: &RegKey) -> RegBackup {
+    let mut values = Vec::new();
+    for (name, value) in key.enum_values().flatten() {
+        values.push(SavedValue {
+            name,
+            bytes: value.bytes.into_owned(),
+            vtype: value.vtype.clone(),
+        });
+    }
+    let mut subkeys = Vec::new();
+    for name in key.enum_keys().flatten() {
+        if let Ok(sub) = key.open_subkey(&name) {
+            subkeys.push((name, backup_existing(&sub)));
+        }
+    }
+    RegBackup {
+        existed: true,
+        values,
+        subkeys,
+    }
+}
+
+fn backup_key(root: &RegKey, path: &str) -> RegBackup {
+    match root.open_subkey(path) {
+        Ok(key) => backup_existing(&key),
+        Err(_) => RegBackup::default(),
+    }
+}
+
+fn recreate_backup(root: &RegKey, path: &str, backup: &RegBackup) {
+    let Ok((key, _)) = root.create_subkey(path) else {
+        return;
+    };
+    for value in &backup.values {
+        let raw = RegValue {
+            bytes: Cow::Owned(value.bytes.clone()),
+            vtype: value.vtype.clone(),
+        };
+        let _ = key.set_raw_value(&value.name, &raw);
+    }
+    for (name, sub) in &backup.subkeys {
+        recreate_backup(root, &format!("{path}\\{name}"), sub);
+    }
+}
+
+fn restore_key(root: &RegKey, path: &str, backup: &RegBackup) {
+    let _ = root.delete_subkey_all(path);
+    if backup.existed {
+        recreate_backup(root, path, backup);
+    }
+}
+
+fn set_open_with_progid(reg: &RegKey, torrent_key: &str) -> Result<()> {
+    let path = format!("{torrent_key}\\OpenWithProgids");
+    let (key, _) = reg
+        .create_subkey(&path)
+        .with_context(|| format!("не удалось открыть ключ реестра {path}"))?;
+    let raw = RegValue {
+        bytes: Cow::Borrowed(&[]),
+        vtype: RegType::REG_NONE,
+    };
+    key.set_raw_value("RustLoad.Torrent", &raw)
+        .with_context(|| format!("не удалось записать значение в {path}"))?;
+    Ok(())
 }
 
 pub fn install_app(
@@ -184,10 +323,18 @@ pub fn install_app(
     layout: &InstallLayout,
     progress: &mut dyn FnMut(f32, InstallStep),
 ) -> Result<()> {
+    install_app_inner(payload, request, layout, progress, None)
+}
+
+fn install_app_inner(
+    payload: &[u8],
+    request: &InstallRequest,
+    layout: &InstallLayout,
+    progress: &mut dyn FnMut(f32, InstallStep),
+    fail_after: Option<InstallStep>,
+) -> Result<()> {
     let install_dir = &request.install_dir;
-    if install_dir.exists() && !install_dir.is_dir() {
-        bail!("папка установки занята файлом");
-    }
+    validate_install_dir(install_dir)?;
     validate_writable_dir(install_dir)
         .with_context(|| format!("папка установки недоступна: {}", install_dir.display()))?;
 
@@ -221,11 +368,9 @@ pub fn install_app(
         return Err(err);
     }
 
-    if target_exe.exists() {
-        if fs::remove_file(&target_exe).is_err() {
-            let _ = fs::remove_file(&tmp_exe);
-            bail!(BUSY_EXE);
-        }
+    if target_exe.exists() && fs::remove_file(&target_exe).is_err() {
+        let _ = fs::remove_file(&tmp_exe);
+        bail!(BUSY_EXE);
     }
     if fs::rename(&tmp_exe, &target_exe).is_err() {
         let _ = fs::remove_file(&tmp_exe);
@@ -236,46 +381,52 @@ pub fn install_app(
         return Err(err).context("не удалось записать uninstall.ps1");
     }
 
-    let mut flags = RollbackFlags {
-        shortcut_created: false,
-        progid_created: false,
-        torrent_touched: false,
-        uninstall_touched: false,
-        previous_torrent: None,
-    };
+    let reg = hkcu();
+    let torrent_path = format!("{}\\.torrent", layout.classes_root);
+    let progid_path = format!("{}\\RustLoad.Torrent", layout.classes_root);
+    let torrent_backup = backup_key(&reg, &torrent_path);
+    let progid_backup = backup_key(&reg, &progid_path);
+    let uninstall_backup = backup_key(&reg, &layout.uninstall_key);
+    let shortcut_backup = fs::read(&layout.shortcut_path).ok();
+    let mut shortcut_attempted = false;
+    let mut association_attempted = false;
+    let mut uninstall_attempted = false;
 
     let result = (|| -> Result<()> {
+        shortcut_attempted = true;
+        progress(0.7, InstallStep::Shortcut);
         create_shortcut(&layout.shortcut_path, &target_exe)?;
-        flags.shortcut_created = true;
         progress(0.8, InstallStep::Shortcut);
+        if fail_after == Some(InstallStep::Shortcut) {
+            bail!("injected failure after shortcut");
+        }
 
-        let reg = hkcu();
         if request.associate {
-            flags.previous_torrent = previous_torrent_default(&layout.classes_root);
-            flags.torrent_touched = true;
-            set_default(
-                &reg,
-                &format!("{}\\.torrent", layout.classes_root),
-                "RustLoad.Torrent",
-            )?;
-            let progid = format!("{}\\RustLoad.Torrent", layout.classes_root);
-            flags.progid_created = true;
-            set_default(&reg, &progid, "Торрент-файл RustLoad")?;
+            association_attempted = true;
+            progress(0.8, InstallStep::Association);
+            set_default(&reg, &torrent_path, "RustLoad.Torrent")?;
+            set_open_with_progid(&reg, &torrent_path)?;
             let exe_str = target_exe.to_string_lossy();
+            set_default(&reg, &progid_path, "Торрент-файл RustLoad")?;
             set_default(
                 &reg,
-                &format!("{progid}\\DefaultIcon"),
+                &format!("{progid_path}\\DefaultIcon"),
                 &format!("\"{exe_str}\",0"),
             )?;
             set_default(
                 &reg,
-                &format!("{progid}\\shell\\open\\command"),
+                &format!("{progid_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
             )?;
+            notify_shell_association_changed();
             progress(0.9, InstallStep::Association);
+            if fail_after == Some(InstallStep::Association) {
+                bail!("injected failure after association");
+            }
         }
 
-        flags.uninstall_touched = true;
+        uninstall_attempted = true;
+        progress(0.9, InstallStep::UninstallEntry);
         let uninstall_key = &layout.uninstall_key;
         let exe_str = target_exe.to_string_lossy();
         let install_str = install_dir.to_string_lossy();
@@ -303,22 +454,36 @@ pub fn install_app(
             .with_context(|| format!("не удалось открыть ключ реестра {uninstall_key}"))?;
         key.set_value("NoModify", &1u32)?;
         key.set_value("NoRepair", &1u32)?;
-        let estimated_kb =
-            ((payload.len() as u64 + UNINSTALL_SCRIPT.len() as u64 + 1023) / 1024).max(1) as u32;
+        let estimated_kb = (payload.len() as u64 + UNINSTALL_SCRIPT.len() as u64)
+            .div_ceil(1024)
+            .max(1) as u32;
         key.set_value("EstimatedSize", &estimated_kb)?;
         progress(1.0, InstallStep::UninstallEntry);
+        if fail_after == Some(InstallStep::UninstallEntry) {
+            bail!("injected failure after uninstall entry");
+        }
         Ok(())
     })();
 
     if let Err(err) = result {
-        rollback(
-            layout,
-            flags.shortcut_created,
-            flags.progid_created,
-            flags.torrent_touched,
-            flags.previous_torrent.as_deref(),
-            flags.uninstall_touched,
-        );
+        if shortcut_attempted {
+            match &shortcut_backup {
+                Some(bytes) => {
+                    let _ = fs::write(&layout.shortcut_path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&layout.shortcut_path);
+                }
+            }
+        }
+        if association_attempted {
+            restore_key(&reg, &torrent_path, &torrent_backup);
+            restore_key(&reg, &progid_path, &progid_backup);
+            notify_shell_association_changed();
+        }
+        if uninstall_attempted {
+            restore_key(&reg, &layout.uninstall_key, &uninstall_backup);
+        }
         return Err(err);
     }
     Ok(())
@@ -350,7 +515,10 @@ mod tests {
                 .unwrap_or(0);
             let id = NEXT_REG.fetch_add(1, Ordering::Relaxed);
             Self {
-                prefix: format!("Software\\RustLoadTest\\rl-{}-{id}-{nanos}", std::process::id()),
+                prefix: format!(
+                    "Software\\RustLoadTest\\rl-{}-{id}-{nanos}",
+                    std::process::id()
+                ),
             }
         }
 
@@ -384,9 +552,14 @@ mod tests {
         let payload = b"MZ test payload";
 
         let mut events: Vec<(f32, InstallStep)> = Vec::new();
-        install_app(payload, &request(&install_dir, true), &layout, &mut |fraction, step| {
-            events.push((fraction, step));
-        })
+        install_app(
+            payload,
+            &request(&install_dir, true),
+            &layout,
+            &mut |fraction, step| {
+                events.push((fraction, step));
+            },
+        )
         .unwrap();
 
         assert_eq!(fs::read(install_dir.join("rustload.exe")).unwrap(), payload);
@@ -419,7 +592,10 @@ mod tests {
             "RustLoad"
         );
         let uninstall_string: String = uninstall.get_value("UninstallString").unwrap();
-        assert!(uninstall_string.contains("uninstall.ps1"), "{uninstall_string}");
+        assert!(
+            uninstall_string.contains("uninstall.ps1"),
+            "{uninstall_string}"
+        );
 
         assert!(!events.is_empty());
         assert_eq!(events.first().unwrap().0, 0.0);
@@ -432,7 +608,10 @@ mod tests {
             InstallStep::UninstallEntry => 3,
         };
         for pair in events.windows(2) {
-            assert!(pair[1].0 >= pair[0].0, "progress went backwards: {events:?}");
+            assert!(
+                pair[1].0 >= pair[0].0,
+                "progress went backwards: {events:?}"
+            );
             assert!(
                 order(pair[1].1) >= order(pair[0].1),
                 "steps out of order: {events:?}"
@@ -444,7 +623,10 @@ mod tests {
             InstallStep::Association,
             InstallStep::UninstallEntry,
         ] {
-            assert!(events.iter().any(|(_, s)| *s == step), "missing {step:?}: {events:?}");
+            assert!(
+                events.iter().any(|(_, s)| *s == step),
+                "missing {step:?}: {events:?}"
+            );
         }
     }
 
@@ -456,9 +638,14 @@ mod tests {
         let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
         let layout = reg.layout(&install_dir, &shortcut);
         let mut steps = Vec::new();
-        install_app(b"payload", &request(&install_dir, false), &layout, &mut |_, step| {
-            steps.push(step);
-        })
+        install_app(
+            b"payload",
+            &request(&install_dir, false),
+            &layout,
+            &mut |_, step| {
+                steps.push(step);
+            },
+        )
         .unwrap();
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -482,9 +669,14 @@ mod tests {
         let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
         let layout = reg.layout(&install_dir, &shortcut);
         let mut steps = Vec::new();
-        let err = install_app(b"payload", &request(&install_dir, true), &layout, &mut |_, step| {
-            steps.push(step);
-        })
+        let err = install_app(
+            b"payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, step| {
+                steps.push(step);
+            },
+        )
         .unwrap_err();
         assert!(!err.to_string().is_empty());
         assert!(!steps.iter().any(|s| matches!(
@@ -492,12 +684,315 @@ mod tests {
             InstallStep::Association | InstallStep::UninstallEntry | InstallStep::Shortcut
         )));
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        assert!(hkcu.open_subkey(format!("{}\\Classes", reg.prefix)).is_err());
+        assert!(
+            hkcu.open_subkey(format!("{}\\Classes", reg.prefix))
+                .is_err()
+        );
         assert!(!shortcut.exists());
 
         fs::remove_file(&install_dir).unwrap();
-        install_app(b"payload", &request(&install_dir, true), &layout, &mut |_, _| {}).unwrap();
+        install_app(
+            b"payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert!(install_dir.join("rustload.exe").is_file());
+    }
+
+    fn seed_foreign_torrent_entries(prefix: &str, old_default: &str) {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let torrent_path = format!("{prefix}\\Classes\\.torrent");
+        let (torrent, _) = hkcu.create_subkey(&torrent_path).unwrap();
+        torrent.set_value("", &old_default).unwrap();
+        torrent
+            .set_value("Content Type", &"application/x-bittorrent")
+            .unwrap();
+        let (open_with, _) = hkcu
+            .create_subkey(format!("{torrent_path}\\OpenWithProgids"))
+            .unwrap();
+        open_with.set_value(&old_default, &"").unwrap();
+        open_with.set_value("SomeOther.Torrent", &"").unwrap();
+        let (old_progid, _) = hkcu
+            .create_subkey(format!("{prefix}\\Classes\\{old_default}"))
+            .unwrap();
+        old_progid.set_value("", &"Old torrent handler").unwrap();
+    }
+
+    #[test]
+    fn rejects_foreign_files_and_protected_install_dirs() {
+        let tmp = TempDir::new("install-foreign");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("CustomTools");
+        fs::create_dir_all(&install_dir).unwrap();
+        write_file(&install_dir.join("notes.txt"), b"keep my notes");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+
+        let err = install_app(
+            b"payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("пуст") || message.contains("RustLoad"),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("notes.txt")).unwrap(),
+            b"keep my notes"
+        );
+        assert!(!install_dir.join("rustload.exe").exists());
+        assert!(!install_dir.join("uninstall.ps1").exists());
+        assert!(!shortcut.exists());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        assert!(
+            hkcu.open_subkey(format!("{}\\Classes", reg.prefix))
+                .is_err()
+        );
+
+        assert!(validate_install_dir(Path::new(r"C:\")).is_err());
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            assert!(validate_install_dir(Path::new(&windir)).is_err());
+        }
+    }
+
+    #[test]
+    fn uninstall_script_removes_only_owned_files_and_registry() {
+        let tmp = TempDir::new("uninstall-sentinel");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("CustomInstall");
+        fs::create_dir_all(&install_dir).unwrap();
+        write_file(&install_dir.join("rustload.exe"), b"exe");
+        write_file(
+            &install_dir.join("uninstall.ps1"),
+            UNINSTALL_SCRIPT.as_bytes(),
+        );
+        write_file(&install_dir.join("rustload.exe.new"), b"temp");
+        write_file(&install_dir.join("user-note.txt"), b"keep me");
+
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        write_file(&shortcut, b"shortcut");
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let classes = format!("{}\\Classes", reg.prefix);
+        seed_foreign_torrent_entries(&reg.prefix, "RustLoad.Torrent");
+        let (old_open_with, _) = hkcu
+            .create_subkey(format!("{classes}\\.torrent\\OpenWithProgids"))
+            .unwrap();
+        old_open_with.set_value("RustLoad.Torrent", &"").unwrap();
+        let (progid, _) = hkcu
+            .create_subkey(format!("{classes}\\RustLoad.Torrent"))
+            .unwrap();
+        progid.set_value("", &"RustLoad torrent").unwrap();
+        let (uninstall, _) = hkcu
+            .create_subkey(format!("{}\\Uninstall", reg.prefix))
+            .unwrap();
+        uninstall.set_value("DisplayName", &"RustLoad").unwrap();
+
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(install_dir.join("uninstall.ps1"))
+            .env("RUSTLOAD_TEST_SKIP_STOP_PROCESS", "1")
+            .env("RUSTLOAD_TEST_CLASSES_ROOT", format!(r"HKCU:\{classes}"))
+            .env(
+                "RUSTLOAD_TEST_UNINSTALL_KEY",
+                format!(r"HKCU:\{}\Uninstall", reg.prefix),
+            )
+            .env("RUSTLOAD_TEST_SHORTCUT", &shortcut)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (install_dir.join("rustload.exe").exists() || shortcut.exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!install_dir.join("rustload.exe").exists());
+        assert!(!install_dir.join("uninstall.ps1").exists());
+        assert!(!install_dir.join("rustload.exe.new").exists());
+        assert!(!shortcut.exists());
+        assert!(
+            install_dir.is_dir(),
+            "folder with a foreign file must survive"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("user-note.txt")).unwrap(),
+            b"keep me"
+        );
+
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\RustLoad.Torrent"))
+                .is_err()
+        );
+        assert!(
+            hkcu.open_subkey(format!("{}\\Uninstall", reg.prefix))
+                .is_err()
+        );
+        let torrent = hkcu.open_subkey(format!("{classes}\\.torrent")).unwrap();
+        assert!(torrent.get_value::<String, _>("").is_err());
+        assert_eq!(
+            torrent.get_value::<String, _>("Content Type").unwrap(),
+            "application/x-bittorrent"
+        );
+        let open_with = torrent.open_subkey("OpenWithProgids").unwrap();
+        assert!(
+            open_with
+                .get_value::<String, _>("RustLoad.Torrent")
+                .is_err()
+        );
+        assert!(
+            open_with
+                .get_value::<String, _>("SomeOther.Torrent")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn failure_after_all_steps_restores_previous_state() {
+        let tmp = TempDir::new("install-rollback");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("RustLoad");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        write_file(&shortcut, b"old shortcut bytes");
+        let layout = reg.layout(&install_dir, &shortcut);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+        let classes = format!("{}\\Classes", reg.prefix);
+        seed_foreign_torrent_entries(&reg.prefix, "Old.Torrent");
+        let (old_progid, _) = hkcu
+            .create_subkey(format!("{classes}\\RustLoad.Torrent"))
+            .unwrap();
+        old_progid.set_value("", &"Previous RustLoad").unwrap();
+        old_progid.set_value("DefaultIcon", &"old-icon").unwrap();
+        let (old_uninstall, _) = hkcu
+            .create_subkey(format!("{}\\Uninstall", reg.prefix))
+            .unwrap();
+        old_uninstall
+            .set_value("DisplayName", &"Old RustLoad")
+            .unwrap();
+        old_uninstall.set_value("OldValue", &"keep").unwrap();
+
+        let err = install_app_inner(
+            b"new payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+            Some(InstallStep::UninstallEntry),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+
+        assert_eq!(fs::read(&shortcut).unwrap(), b"old shortcut bytes");
+        let torrent = hkcu.open_subkey(format!("{classes}\\.torrent")).unwrap();
+        assert_eq!(torrent.get_value::<String, _>("").unwrap(), "Old.Torrent");
+        assert_eq!(
+            torrent.get_value::<String, _>("Content Type").unwrap(),
+            "application/x-bittorrent"
+        );
+        assert!(
+            torrent
+                .open_subkey("OpenWithProgids")
+                .unwrap()
+                .get_value::<String, _>("Old.Torrent")
+                .is_ok()
+        );
+        let progid = hkcu
+            .open_subkey(format!("{classes}\\RustLoad.Torrent"))
+            .unwrap();
+        assert_eq!(
+            progid.get_value::<String, _>("").unwrap(),
+            "Previous RustLoad"
+        );
+        assert_eq!(
+            progid.get_value::<String, _>("DefaultIcon").unwrap(),
+            "old-icon"
+        );
+        let uninstall = hkcu
+            .open_subkey(format!("{}\\Uninstall", reg.prefix))
+            .unwrap();
+        assert_eq!(
+            uninstall.get_value::<String, _>("DisplayName").unwrap(),
+            "Old RustLoad"
+        );
+        assert_eq!(
+            uninstall.get_value::<String, _>("OldValue").unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn failure_after_shortcut_removes_new_shortcut_and_writes_no_registry() {
+        let tmp = TempDir::new("install-fail-shortcut");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("RustLoad");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+        let err = install_app_inner(
+            b"payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+            Some(InstallStep::Shortcut),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected"), "{err}");
+        assert!(!shortcut.exists());
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        assert!(
+            hkcu.open_subkey(format!("{}\\Classes", reg.prefix))
+                .is_err()
+        );
+        assert!(
+            hkcu.open_subkey(format!("{}\\Uninstall", reg.prefix))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn association_registers_open_with_progid() {
+        let tmp = TempDir::new("install-openwith");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("RustLoad");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+        install_app(
+            b"payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let open_with = hkcu
+            .open_subkey(format!(
+                "{}\\Classes\\.torrent\\OpenWithProgids",
+                reg.prefix
+            ))
+            .unwrap();
+        assert!(open_with.get_raw_value("RustLoad.Torrent").is_ok());
+    }
+
+    #[test]
+    fn user_choice_conflict_detects_other_default() {
+        assert_eq!(user_choice_conflict(Some("RustLoad.Torrent")), None);
+        assert_eq!(user_choice_conflict(None), None);
+        assert_eq!(
+            user_choice_conflict(Some("qBittorrent.torrent")),
+            Some("qBittorrent.torrent".to_owned())
+        );
     }
 
     #[test]
@@ -545,7 +1040,11 @@ mod tests {
 
         assert!(install_dir.join("rustload.exe").is_file());
         assert!(install_dir.join("uninstall.ps1").is_file());
-        assert!(shortcut.is_file(), "shortcut missing at {}", shortcut.display());
+        assert!(
+            shortcut.is_file(),
+            "shortcut missing at {}",
+            shortcut.display()
+        );
         assert_eq!(
             hkcu.open_subkey(format!("{classes}\\.torrent"))
                 .unwrap()
@@ -581,7 +1080,11 @@ mod tests {
         while install_dir.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(200));
         }
-        assert!(!install_dir.exists(), "install dir still exists: {}", install_dir.display());
+        assert!(
+            !install_dir.exists(),
+            "install dir still exists: {}",
+            install_dir.display()
+        );
         assert!(!shortcut.exists(), "shortcut still exists");
         assert!(
             hkcu.open_subkey(format!("{classes}\\RustLoad.Torrent"))
@@ -638,9 +1141,14 @@ mod tests {
             .open(&exe)
             .unwrap();
         let mut steps = Vec::new();
-        let err = install_app(b"new exe payload", &request(&install_dir, true), &layout, &mut |_, step| {
-            steps.push(step);
-        })
+        let err = install_app(
+            b"new exe payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, step| {
+                steps.push(step);
+            },
+        )
         .unwrap_err();
         let message = err.to_string();
         assert!(
@@ -650,7 +1158,10 @@ mod tests {
         assert!(!install_dir.join("rustload.exe.new").exists());
         assert!(!shortcut.exists());
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        assert!(hkcu.open_subkey(format!("{}\\Classes", reg.prefix)).is_err());
+        assert!(
+            hkcu.open_subkey(format!("{}\\Classes", reg.prefix))
+                .is_err()
+        );
         assert!(!steps.iter().any(|s| matches!(
             s,
             InstallStep::Association | InstallStep::UninstallEntry | InstallStep::Shortcut
@@ -658,7 +1169,13 @@ mod tests {
 
         drop(lock);
         assert_eq!(fs::read(&exe).unwrap(), b"old exe");
-        install_app(b"new exe payload", &request(&install_dir, true), &layout, &mut |_, _| {}).unwrap();
+        install_app(
+            b"new exe payload",
+            &request(&install_dir, true),
+            &layout,
+            &mut |_, _| {},
+        )
+        .unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new exe payload");
         assert!(shortcut.is_file());
     }

@@ -20,18 +20,8 @@ impl TuningProfile {
         let (runtime_workers, blocking_threads, peer_limit, concurrent_init) = match hw.total_ram_mb
         {
             0..4096 => (cores.clamp(2, 4), 4, 48, 2),
-            4096..8192 => (
-                cores.clamp(2, 6),
-                (cores * 2).clamp(4, 8),
-                80,
-                3,
-            ),
-            8192..16384 => (
-                cores.clamp(2, 8),
-                (cores * 2).clamp(4, 12),
-                128,
-                4,
-            ),
+            4096..8192 => (cores.clamp(2, 6), (cores * 2).clamp(4, 8), 80, 3),
+            8192..16384 => (cores.clamp(2, 8), (cores * 2).clamp(4, 12), 128, 4),
             _ => (cores.clamp(4, 8), (cores * 2).clamp(8, 16), 192, 6),
         };
         Self {

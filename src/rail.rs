@@ -53,7 +53,7 @@ pub fn paint(painter: &Painter, track: Rect, fraction: f32, style: RailStyle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2, Rect};
+    use egui::{Rect, pos2, vec2};
 
     #[test]
     fn readhead_and_fill_clamp() {

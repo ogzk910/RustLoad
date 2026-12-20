@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use egui::style::WidgetVisuals;
 use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
     Style, TextStyle, Theme, ThemePreference, Visuals, vec2,
 };
-use egui::style::WidgetVisuals;
 
 pub const FAMILY_REGULAR: &str = "onest";
 pub const FAMILY_MEDIUM: &str = "onest-medium";
@@ -132,10 +132,9 @@ pub fn install_fonts(ctx: &Context) {
         ),
     ];
     for (name, bytes) in files {
-        fonts.font_data.insert(
-            name.to_owned(),
-            Arc::new(FontData::from_static(bytes)),
-        );
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
     }
 
     let proportional_fallback = fonts
@@ -287,10 +286,9 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
     style
         .text_styles
         .insert(TextStyle::Small, font(FontWeight::Regular, 13.0));
-    style.text_styles.insert(
-        TextStyle::Monospace,
-        font(FontWeight::Mono, 13.0),
-    );
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, font(FontWeight::Mono, 13.0));
     style
         .text_styles
         .insert(TextStyle::Heading, font(FontWeight::SemiBold, 24.0));

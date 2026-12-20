@@ -1,22 +1,62 @@
 $ErrorActionPreference = 'SilentlyContinue'
 $installDir = $PSScriptRoot
+$classesRoot = if ($env:RUSTLOAD_TEST_CLASSES_ROOT) { $env:RUSTLOAD_TEST_CLASSES_ROOT } else { 'HKCU:\Software\Classes' }
+$uninstallKey = if ($env:RUSTLOAD_TEST_UNINSTALL_KEY) { $env:RUSTLOAD_TEST_UNINSTALL_KEY } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad' }
+$shortcut = if ($env:RUSTLOAD_TEST_SHORTCUT) { $env:RUSTLOAD_TEST_SHORTCUT } else { Join-Path ([Environment]::GetFolderPath('Programs')) 'RustLoad.lnk' }
 
-Get-Process -Name 'rustload' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
+if (-not $env:RUSTLOAD_TEST_SKIP_STOP_PROCESS) {
+    Get-Process -Name 'rustload' -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Milliseconds 400
+}
 
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'RustLoad.lnk'
 if (Test-Path -LiteralPath $shortcut) {
     Remove-Item -LiteralPath $shortcut -Force
 }
 
-$torrentKey = 'HKCU:\Software\Classes\.torrent'
-$current = (Get-ItemProperty -LiteralPath $torrentKey -ErrorAction SilentlyContinue).'(default)'
-if ($current -eq 'RustLoad.Torrent') {
-    Remove-Item -LiteralPath $torrentKey -Force -Recurse
-    Remove-Item -LiteralPath 'HKCU:\Software\Classes\RustLoad.Torrent' -Force -Recurse
+$torrentKey = "$classesRoot\.torrent"
+$progIdKey = "$classesRoot\RustLoad.Torrent"
+$openWith = "$torrentKey\OpenWithProgids"
+
+if (Test-Path -LiteralPath $progIdKey) {
+    Remove-Item -LiteralPath $progIdKey -Recurse -Force
 }
 
-Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad' -Force -Recurse
+if (Test-Path -LiteralPath $openWith) {
+    Remove-ItemProperty -LiteralPath $openWith -Name 'RustLoad.Torrent' -Force
+    $ow = Get-Item -LiteralPath $openWith -ErrorAction SilentlyContinue
+    if ($ow -and $ow.ValueCount -eq 0 -and $ow.SubKeyCount -eq 0) {
+        Remove-Item -LiteralPath $openWith -Force
+    }
+}
 
-$env:RUSTLOAD_UNINSTALL_DIR = $installDir
-Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'timeout /t 1 /nobreak >nul & rmdir /s /q "%RUSTLOAD_UNINSTALL_DIR%"' -WindowStyle Hidden
+if (Test-Path -LiteralPath $torrentKey) {
+    $current = (Get-ItemProperty -LiteralPath $torrentKey -ErrorAction SilentlyContinue).'(default)'
+    if ($current -eq 'RustLoad.Torrent') {
+        $nativeTorrent = $torrentKey -replace '^HKCU:\\', 'HKCU\'
+        & reg.exe delete $nativeTorrent /ve /f 2>$null | Out-Null
+        $tk = Get-Item -LiteralPath $torrentKey -ErrorAction SilentlyContinue
+        if ($tk -and $tk.ValueCount -eq 0 -and $tk.SubKeyCount -eq 0) {
+            Remove-Item -LiteralPath $torrentKey -Force
+        }
+    }
+}
+
+if (Test-Path -LiteralPath $uninstallKey) {
+    Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+}
+
+foreach ($name in @('rustload.exe', 'rustload.exe.new', 'uninstall.ps1')) {
+    $owned = Join-Path $installDir $name
+    if (Test-Path -LiteralPath $owned) {
+        Remove-Item -LiteralPath $owned -Force
+    }
+}
+
+$remaining = Get-ChildItem -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
+if (-not $remaining) {
+    Remove-Item -LiteralPath $installDir -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath $installDir) {
+    $env:RUSTLOAD_UNINSTALL_DIR = $installDir
+    Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'timeout /t 1 /nobreak >nul & rmdir "%RUSTLOAD_UNINSTALL_DIR%"' -WindowStyle Hidden
+}
