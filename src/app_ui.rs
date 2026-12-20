@@ -666,6 +666,7 @@ fn draw_shell(
             pad,
             window_controls: true,
             theme_toggle: None,
+            mode: state.theme,
         },
     );
 
@@ -939,7 +940,7 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     let cx = content.center().x;
 
     let mark_rect = Rect::from_center_size(pos2(cx, top + 28.0), vec2(56.0, 56.0));
-    brand::paint_mark(ui.painter(), mark_rect);
+    brand::paint_mark(ui.painter(), mark_rect, pal);
 
     let title_top = top + 56.0 + 20.0;
     let title_rect =

@@ -1,8 +1,14 @@
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::{
+    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
+    TextureOptions, pos2, vec2,
+};
 
-pub const MARK_INK: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
-pub const MARK_ICE: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF5);
-pub const MARK_EMBER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x36);
+use crate::theme::{Palette, ThemeMode};
+
+const LOCKUP_W: usize = 832;
+const LOCKUP_H: usize = 192;
+const LOCKUP_DARK_RGBA: &[u8] = include_bytes!("../assets/lockup-dark.rgba");
+const LOCKUP_LIGHT_RGBA: &[u8] = include_bytes!("../assets/lockup-light.rgba");
 
 fn mapper(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
     let scale = rect.width().min(rect.height()) / 32.0;
@@ -10,53 +16,79 @@ fn mapper(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
     move |x, y| pos2(origin.x + x * scale, origin.y + y * scale)
 }
 
-fn capsule(painter: &Painter, points: &[Pos2], width: f32, color: Color32) {
-    let stroke = Stroke::new(width, color);
-    for pair in points.windows(2) {
-        painter.line_segment([pair[0], pair[1]], stroke);
-    }
-    for point in points {
-        painter.circle_filled(*point, width / 2.0, color);
-    }
+/// Paints the RustLoad "Flow" mark on a 32-unit grid.
+/// The geometry matches `assets/brand/mark-*.svg`.
+pub fn paint_mark(painter: &Painter, rect: Rect, pal: &Palette) {
+    let m = mapper(rect);
+    let poly = |points: &[(f32, f32)], color: Color32| {
+        let pts: Vec<Pos2> = points.iter().map(|&(x, y)| m(x, y)).collect();
+        painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    poly(
+        &[(12.0, 4.0), (19.0, 4.0), (9.0, 28.0), (2.0, 28.0)],
+        pal.text,
+    );
+    poly(
+        &[(23.0, 4.0), (30.0, 4.0), (22.0, 22.0), (13.0, 28.0)],
+        pal.accent,
+    );
+    poly(
+        &[(22.0, 22.0), (30.0, 22.0), (30.0, 28.0), (13.0, 28.0)],
+        pal.accent,
+    );
+    // Cover the anti-aliased seam between the two accent polygons.
+    let unit = rect.width().min(rect.height()) / 32.0;
+    painter.line_segment(
+        [m(13.0, 28.0), m(22.0, 22.0)],
+        Stroke::new((0.6 * unit).max(0.6), pal.accent),
+    );
 }
 
-/// Paints the RustLoad mark: an R whose diagonal leg becomes a download arrow.
-pub fn paint_mark(painter: &Painter, rect: Rect) {
-    let m = mapper(rect);
-    let scale = rect.width().min(rect.height()) / 32.0;
-    let radius = (7.5 * scale).round().clamp(2.0, 255.0) as u8;
-    painter.rect(
+fn lockup_texture(ctx: &Context, mode: ThemeMode) -> TextureHandle {
+    let id = match mode {
+        ThemeMode::Dark => Id::unique("rustload-lockup-dark"),
+        ThemeMode::Light => Id::unique("rustload-lockup-light"),
+    };
+    if let Some(handle) = ctx.data_mut(|data| data.get_temp::<TextureHandle>(id)) {
+        return handle;
+    }
+    let (bytes, name) = match mode {
+        ThemeMode::Dark => (LOCKUP_DARK_RGBA, "rustload-lockup-dark"),
+        ThemeMode::Light => (LOCKUP_LIGHT_RGBA, "rustload-lockup-light"),
+    };
+    let image = ColorImage::from_rgba_unmultiplied([LOCKUP_W, LOCKUP_H], bytes);
+    let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
+    handle
+}
+
+pub fn lockup_width(height: f32) -> f32 {
+    height * LOCKUP_W as f32 / LOCKUP_H as f32
+}
+
+/// Paints the official horizontal lockup (mark + RustLoad wordmark).
+pub fn paint_lockup(
+    ctx: &Context,
+    painter: &Painter,
+    pos: Pos2,
+    height: f32,
+    mode: ThemeMode,
+) -> Rect {
+    let handle = lockup_texture(ctx, mode);
+    let rect = Rect::from_min_size(pos, vec2(lockup_width(height), height));
+    painter.image(
+        handle.id(),
         rect,
-        CornerRadius::same(radius),
-        MARK_INK,
-        Stroke::new(
-            (0.5 * scale).max(0.5),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-        ),
-        StrokeKind::Inside,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
-
-    let stroke = (2.65 * scale).max(1.2);
-    let arc: Vec<Pos2> = (0..=16)
-        .map(|i| {
-            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 16.0;
-            m(15.6 + angle.cos() * 3.7, 12.1 + angle.sin() * 3.7)
-        })
-        .collect();
-
-    capsule(painter, &[m(9.0, 8.4), m(9.0, 24.0)], stroke, MARK_ICE);
-    capsule(painter, &[m(9.0, 8.4), m(15.6, 8.4)], stroke, MARK_ICE);
-    capsule(painter, &[m(9.0, 15.8), m(15.6, 15.8)], stroke, MARK_ICE);
-    capsule(painter, &arc, stroke, MARK_ICE);
-
-    capsule(painter, &[m(14.8, 15.8), m(22.8, 23.8)], stroke, MARK_EMBER);
-    capsule(painter, &[m(22.8, 23.8), m(22.8, 19.9)], stroke, MARK_EMBER);
-    capsule(painter, &[m(22.8, 23.8), m(18.9, 23.8)], stroke, MARK_EMBER);
+    rect
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme;
 
     #[test]
     fn mark_paints_without_panicking() {
@@ -66,10 +98,31 @@ mod tests {
             egui::Order::Foreground,
             egui::Id::unique("brand-test"),
         ));
-        for size in [16.0, 24.0, 44.0] {
-            let rect = Rect::from_min_size(Pos2::ZERO, vec2(size, size));
-            paint_mark(&painter, rect);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let pal = theme::palette(mode);
+            for size in [16.0, 24.0, 44.0] {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(size, size));
+                paint_mark(&painter, rect, &pal);
+            }
         }
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn lockup_texture_loads_once_and_keeps_aspect() {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("lockup-test"),
+        ));
+        assert!((lockup_width(30.0) - 130.0).abs() < 0.01);
+        let dark = lockup_texture(&ctx, ThemeMode::Dark);
+        let dark_again = lockup_texture(&ctx, ThemeMode::Dark);
+        assert_eq!(dark.id(), dark_again.id());
+        let rect = paint_lockup(&ctx, &painter, pos2(0.0, 0.0), 30.0, ThemeMode::Dark);
+        assert_eq!(rect.width(), lockup_width(30.0));
         let mut output = ctx.end_pass();
         output.textures_delta.clear();
     }

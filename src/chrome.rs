@@ -1,11 +1,11 @@
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Key, Pos2, Rect, ResizeDirection, Role, Sense,
-    Stroke, StrokeKind, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Key, Pos2, Rect, ResizeDirection, Role, Sense, Stroke,
+    StrokeKind, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
 
 use crate::brand;
 use crate::icons::{self, Icon};
-use crate::theme::{self, FontWeight, Palette, ThemeMode};
+use crate::theme::{Palette, ThemeMode};
 
 pub const TITLEBAR_H: f32 = 44.0;
 const CAPTION_W: f32 = 46.0;
@@ -16,6 +16,7 @@ pub struct TitleBarOptions {
     pub pad: f32,
     pub window_controls: bool,
     pub theme_toggle: Option<ThemeMode>,
+    pub mode: ThemeMode,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -210,22 +211,16 @@ pub fn draw_title_bar(
         }
     }
 
-    let brand_rect = Rect::from_min_max(
-        pos2(area.left() + opts.pad, bar.top()),
-        pos2(area.left() + opts.pad + 24.0, bar.bottom()),
-    );
-    let mark_rect = Rect::from_center_size(brand_rect.center(), vec2(24.0, 24.0));
-    brand::paint_mark(ui.painter(), mark_rect);
-    let word_rect = Rect::from_min_max(
-        pos2(mark_rect.right() + 10.0, bar.top()),
-        pos2(controls_left - 8.0, bar.bottom()),
-    );
-    ui.painter().text(
-        pos2(word_rect.left(), bar.center().y),
-        Align2::LEFT_CENTER,
-        "RustLoad",
-        theme::font(FontWeight::SemiBold, 15.0),
-        pal.text,
+    let lockup_h = 30.0;
+    brand::paint_lockup(
+        &ctx,
+        ui.painter(),
+        pos2(
+            area.left() + opts.pad,
+            (bar.center().y - lockup_h / 2.0).round(),
+        ),
+        lockup_h,
+        opts.mode,
     );
 
     let drag_rect = Rect::from_min_max(

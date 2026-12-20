@@ -112,6 +112,7 @@ cargo test --release install::tests::real_install_and_uninstall_roundtrip -- --i
 - `src/engine.rs`: движок `librqbit`, очередь загрузок, восстановление, автопрофиль.
 - `src/app.rs`, `src/app_ui.rs`: окно приложения, действия, отрисовка и kittest-снимки.
 - `src/chrome.rs`, `src/brand.rs`, `src/icons.rs`, `src/theme.rs`: окно без системной рамки, логотип, иконки и палитра.
+- `assets/brand/` и `assets/icons/`: векторные мастера логотипа «Поток» и набора системных SVG-иконок.
 - `src/tray.rs`: значок трея, меню, уведомления и открытие ссылок.
 - `src/install.rs`, `src/payload.rs`, `src/setup_ui.rs`, `src/bin/rustload-setup.rs`: установщик и payload с SHA-256.
 - `src/ipc.rs`: передача путей уже запущенному экземпляру с токеном и проверкой протокола.

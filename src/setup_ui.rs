@@ -150,6 +150,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             pad: PAD,
             window_controls: false,
             theme_toggle: Some(state.theme),
+            mode: state.theme,
         },
     );
     if chrome_events.theme_clicked {
@@ -443,7 +444,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
         SetupStage::Installed => {
             let top = header_bottom + 44.0;
             let mark_rect = Rect::from_min_size(pos2(left, top), vec2(40.0, 40.0));
-            crate::brand::paint_mark(ui.painter(), mark_rect);
+            crate::brand::paint_mark(ui.painter(), mark_rect, &pal);
             let title_rect = Rect::from_min_max(pos2(left + 56.0, top), pos2(right, top + 40.0));
             text_node(
                 ui,
