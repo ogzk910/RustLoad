@@ -29,3 +29,7 @@ First public release.
 - Installer with desktop and Start menu shortcut options, optional launch after install, app registration in Windows Search and Open With, uninstall script, and rollback on failure.
 - Antivirus quarantine recovery with error 225 explanation and a check that `rustload.exe` still exists after installation.
 - GitHub Actions: formatting, Clippy, tests, installer build, and release publishing on tags. Documentation, MIT license, and community files.
+
+### Fixed
+
+- Windows Defender false positive `Trojan:Win32/Bearfoos.B!ml` on the unsigned `rustload.exe`: both executables now carry full version metadata (ProductName, CompanyName, FileDescription, OriginalFilename, InternalName, LegalCopyright, versions, and repository URL) and an application manifest with `asInvoker`, long path support, and UTF-8.

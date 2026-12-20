@@ -53,3 +53,7 @@
 - Проверка папок ограничена по частоте и отключена в трее.
 - Значок трея читает снимок без клонирования списка загрузок.
 - Release-профиль: LTO, один codegen unit, отключённые проверки переполнения, `panic = "abort"`.
+
+### Исправлено
+
+- Ложное срабатывание Защитника Windows `Trojan:Win32/Bearfoos.B!ml` на неподписанный `rustload.exe`: в оба exe добавлены полные метаданные версии (ProductName, CompanyName, FileDescription, OriginalFilename, InternalName, LegalCopyright, версии и ссылка на репозиторий) и манифест приложения с `asInvoker`, поддержкой длинных путей и UTF-8.
