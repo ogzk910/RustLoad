@@ -1,3 +1,4 @@
+pub mod engine;
 pub mod format;
 pub mod icons;
 pub mod model;
