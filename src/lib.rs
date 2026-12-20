@@ -9,7 +9,11 @@ pub mod model;
 pub mod paths;
 pub mod payload;
 pub mod rail;
+pub mod setup_ui;
 pub mod store;
+#[cfg(test)]
+pub(crate) static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod theme;

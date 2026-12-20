@@ -61,7 +61,7 @@ impl UiState {
     }
 }
 
-fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgba_unmultiplied(
@@ -137,7 +137,7 @@ fn text_pos(rect: Rect, align: Align2) -> Pos2 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn text_node(
+pub(crate) fn text_node(
     ui: &mut Ui,
     rect: Rect,
     text: &str,
@@ -172,7 +172,7 @@ fn text_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn wrapped_node(
+pub(crate) fn wrapped_node(
     ui: &mut Ui,
     pos: Pos2,
     max_width: f32,
@@ -202,7 +202,7 @@ fn wrapped_node(
     rect
 }
 
-fn wrapped_height(ui: &Ui, text: &str, font: FontId, max_width: f32) -> f32 {
+pub(crate) fn wrapped_height(ui: &Ui, text: &str, font: FontId, max_width: f32) -> f32 {
     ui.painter()
         .layout(text.to_owned(), font, Color32::WHITE, max_width)
         .size()
@@ -210,7 +210,7 @@ fn wrapped_height(ui: &Ui, text: &str, font: FontId, max_width: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ButtonKind {
+pub(crate) enum ButtonKind {
     Primary,
     Secondary,
     Quiet,
@@ -229,7 +229,7 @@ fn button_padding(kind: ButtonKind) -> f32 {
     }
 }
 
-fn button_width(ui: &Ui, label: &str, kind: ButtonKind) -> f32 {
+pub(crate) fn button_width(ui: &Ui, label: &str, kind: ButtonKind) -> f32 {
     let width = ui
         .painter()
         .layout_no_wrap(label.to_owned(), button_font(), Color32::WHITE)
@@ -247,7 +247,7 @@ fn text_button_id(ui: &Ui, label: &str, rect: Rect) -> Id {
     ))
 }
 
-fn text_button(ui: &mut Ui, rect: Rect, label: &str, kind: ButtonKind, pal: &Palette) -> bool {
+pub(crate) fn text_button(ui: &mut Ui, rect: Rect, label: &str, kind: ButtonKind, pal: &Palette) -> bool {
     let enabled = ui.is_enabled();
     let id = text_button_id(ui, label, rect);
     let sense = if enabled {
@@ -351,7 +351,7 @@ fn text_button(ui: &mut Ui, rect: Rect, label: &str, kind: ButtonKind, pal: &Pal
     activated
 }
 
-fn icon_button(
+pub(crate) fn icon_button(
     ui: &mut Ui,
     rect: Rect,
     icon: Icon,
@@ -1811,6 +1811,9 @@ mod tests {
 
     #[test]
     fn snapshots() {
+        let _gpu = crate::SNAPSHOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut results = egui_kittest::SnapshotResults::new();
         let mut h = harness(
             UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark),

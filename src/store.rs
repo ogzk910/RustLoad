@@ -57,6 +57,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn system_theme() -> ThemeChoice {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        let value = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"));
+        match value {
+            Ok(1) => ThemeChoice::Light,
+            _ => ThemeChoice::Dark,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ThemeChoice::Dark
+    }
+}
+
 pub fn load_config(data_dir: &Path, defaults: Config) -> Config {
     let path = data_dir.join("config.json");
     let Ok(text) = fs::read_to_string(&path) else {

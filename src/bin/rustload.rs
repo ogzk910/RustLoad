@@ -13,7 +13,7 @@ use rustload::app::RustLoadApp;
 use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
 use rustload::ipc::{forward_to_running, start_ipc_server};
 use rustload::paths::Paths;
-use rustload::store::{Config, ThemeChoice, load_config, save_config};
+use rustload::store::{Config, load_config, save_config, system_theme};
 use rustload::tuning::{TuningProfile, probe_hardware};
 
 const SINGLE_INSTANCE_ID: &str = "RustLoad.SingleInstance";
@@ -37,25 +37,6 @@ fn torrent_paths_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<PathB
         .filter(|arg| arg.to_ascii_lowercase().ends_with(".torrent"))
         .map(PathBuf::from)
         .collect()
-}
-
-fn system_theme() -> ThemeChoice {
-    #[cfg(windows)]
-    {
-        use winreg::RegKey;
-        use winreg::enums::HKEY_CURRENT_USER;
-        let value = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-            .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"));
-        match value {
-            Ok(1) => ThemeChoice::Light,
-            _ => ThemeChoice::Dark,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        ThemeChoice::Dark
-    }
 }
 
 fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
