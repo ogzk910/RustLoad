@@ -59,10 +59,10 @@ fn circle_intersections(c1: Pos2, r1: f32, c2: Pos2, r2: f32) -> Option<(Pos2, P
 }
 
 fn crescent_points() -> Vec<Pos2> {
-    let c1 = pos2(8.2, 8.4);
-    let r1 = 5.0;
-    let c2 = pos2(10.7, 6.2);
-    let r2 = 4.3;
+    let c1 = pos2(8.0, 8.4);
+    let r1 = 5.2;
+    let c2 = pos2(11.5, 5.8);
+    let r2 = 4.9;
     let Some((p1, p2)) = circle_intersections(c1, r1, c2, r2) else {
         return (0..=32)
             .map(|i| {
@@ -93,7 +93,7 @@ fn crescent_points() -> Vec<Pos2> {
 
     let inner_start_angle = end;
     let inner_end_angle = start;
-    let target_inner = norm_angle((c1 - c2).angle() + PI);
+    let target_inner = norm_angle((c1 - c2).angle());
     let span_inner_ccw = norm_angle(inner_end_angle - inner_start_angle);
     let inner_signed_sweep = if norm_angle(target_inner - inner_start_angle) <= span_inner_ccw {
         span_inner_ccw
