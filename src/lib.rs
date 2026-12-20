@@ -3,6 +3,7 @@ pub mod app_ui;
 pub mod engine;
 pub mod format;
 pub mod icons;
+pub mod install;
 pub mod ipc;
 pub mod model;
 pub mod paths;
