@@ -5,6 +5,7 @@ use eframe::egui;
 
 use crate::app_ui::{UiAction, UiState, draw_app};
 use crate::engine::{EngineCommand, EngineHandle};
+use crate::ipc::IpcServer;
 use crate::model::Banner;
 use crate::paths::validate_writable_dir;
 use crate::store::{Config, ThemeChoice, save_config};
@@ -26,6 +27,7 @@ pub fn choice_from_theme(mode: ThemeMode) -> ThemeChoice {
 
 pub struct RustLoadApp {
     handle: EngineHandle,
+    ipc_server: Option<IpcServer>,
     ui: UiState,
     data_dir: PathBuf,
     config: Config,
@@ -37,6 +39,7 @@ impl RustLoadApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         handle: EngineHandle,
+        ipc_server: Option<IpcServer>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -51,6 +54,7 @@ impl RustLoadApp {
         };
         Self {
             handle,
+            ipc_server,
             ui: UiState::new(snapshot, theme),
             data_dir,
             config,
@@ -186,6 +190,11 @@ impl eframe::App for RustLoadApp {
         for action in actions {
             self.apply_action(action, &ctx);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ipc_server.take();
+        self.handle.shutdown();
     }
 }
 

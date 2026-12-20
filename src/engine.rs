@@ -58,7 +58,7 @@ pub enum EngineCommand {
 pub struct EngineHandle {
     commands: EngineCommandSender,
     snapshot: Arc<Mutex<EngineSnapshot>>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl EngineHandle {
@@ -105,7 +105,7 @@ impl EngineHandle {
         Self {
             commands: tx,
             snapshot,
-            join: Some(join),
+            join: Mutex::new(Some(join)),
         }
     }
 
@@ -121,9 +121,10 @@ impl EngineHandle {
         let _ = self.commands.send(command);
     }
 
-    pub fn shutdown(mut self) {
+    pub fn shutdown(&self) {
         let _ = self.commands.send(EngineCommand::Shutdown);
-        if let Some(join) = self.join.take() {
+        let join = self.join.lock().unwrap().take();
+        if let Some(join) = join {
             let _ = join.join();
         }
     }
