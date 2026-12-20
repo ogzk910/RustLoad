@@ -4425,6 +4425,7 @@ dependencies = [
  "egui_kittest",
  "getrandom 0.3.4",
  "librqbit",
+ "reqwest",
  "rfd",
  "serde",
  "serde_json",

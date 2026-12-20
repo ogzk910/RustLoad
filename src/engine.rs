@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::{Ipv6Addr, SocketAddr};
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerMode,
     ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
@@ -18,13 +20,14 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tracing::{info, warn};
 
 use crate::format::{sanitize_folder_name, unique_folder_path};
+use crate::i18n::{Language, pick};
 use crate::model::{
-    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, RawStats, TorrentStatus,
-    TorrentView, derive_status,
+    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, PendingFileView, RawStats,
+    TorrentStatus, TorrentView, derive_status,
 };
 use crate::paths::{check_download_dir_ready, validate_writable_dir};
 use crate::store::{
-    PersistedState, TorrentRecord, cache_torrent, load_state, read_cached_torrent,
+    PersistedState, SpeedSettings, TorrentRecord, cache_torrent, load_state, read_cached_torrent,
     remove_cached_torrent, save_state,
 };
 use crate::tuning::TuningProfile;
@@ -37,6 +40,8 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub download_dir: PathBuf,
     pub tuning: TuningProfile,
+    pub speed: SpeedSettings,
+    pub language: Language,
 }
 
 #[derive(Debug)]
@@ -45,14 +50,26 @@ pub enum EngineCommand {
     ConfirmAdd,
     CancelAdd,
     SetPendingFolder(PathBuf),
+    SetPendingFile {
+        torrent_index: usize,
+        file_index: usize,
+        selected: bool,
+    },
+    SetPendingAll(bool),
     Pause(String),
     Resume(String),
+    PauseAll,
+    ResumeAll,
     Retry(String),
     Remove {
         info_hash: String,
         delete_files: bool,
     },
     SetDownloadDir(PathBuf),
+    UpdateSettings {
+        speed: SpeedSettings,
+        language: Language,
+    },
     SetUiHidden(bool),
     RetryStartup,
     DismissBanner,
@@ -77,8 +94,9 @@ impl EngineHandle {
             banner: None,
             fatal: None,
             download_dir: cfg.download_dir.clone(),
-            tuning_line: cfg.tuning.footer_line(),
+            tuning_line: cfg.tuning.footer_line(cfg.language),
             wake_seq: 0,
+            lang: cfg.language,
         };
         let snapshot = Arc::new(Mutex::new(initial));
         let snapshot_for_thread = snapshot.clone();
@@ -99,7 +117,12 @@ impl EngineHandle {
                             let mut snap = snapshot_for_thread.lock().unwrap();
                             snap.load = LoadState::Ready;
                             snap.fatal = Some(FatalError {
-                                title: "Не удалось запустить загрузчик".to_owned(),
+                                title: pick(
+                                    cfg.language,
+                                    "Не удалось запустить загрузчик",
+                                    "Could not start the engine",
+                                )
+                                .to_owned(),
                                 message: short_error(&err.into()),
                                 can_change_folder: false,
                             });
@@ -211,13 +234,55 @@ fn ensure_dir_writable(dir: &Path) -> Result<()> {
     validate_writable_dir(dir)
 }
 
-fn owned_folder_for_delete(record: &TorrentRecord) -> std::result::Result<PathBuf, &'static str> {
+fn quote_name(lang: Language, name: &str) -> String {
+    match lang {
+        Language::Russian => format!("«{name}»"),
+        Language::English => format!("\"{name}\""),
+    }
+}
+
+fn format_destination_error(lang: Language, err: &anyhow::Error) -> String {
+    format!(
+        "{}: {}",
+        pick(
+            lang,
+            "Папка недоступна для записи",
+            "Folder is not writable"
+        ),
+        short_error(err)
+    )
+}
+
+fn start_download_error(lang: Language, err: &anyhow::Error) -> String {
+    format!(
+        "{}: {}",
+        pick(
+            lang,
+            "Не удалось начать загрузку",
+            "Could not start the download"
+        ),
+        short_error(err)
+    )
+}
+
+fn owned_folder_for_delete(
+    record: &TorrentRecord,
+    lang: Language,
+) -> std::result::Result<PathBuf, &'static str> {
     let Some(root) = &record.download_root else {
-        return Err("папка торрента не подтверждена");
+        return Err(pick(
+            lang,
+            "папка торрента не подтверждена",
+            "the torrent folder is not confirmed",
+        ));
     };
     let folder = &record.output_folder;
     if !root.is_absolute() || !folder.is_absolute() {
-        return Err("путь папки торрента некорректен");
+        return Err(pick(
+            lang,
+            "путь папки торрента некорректен",
+            "the torrent folder path is invalid",
+        ));
     }
     if folder
         .components()
@@ -226,15 +291,39 @@ fn owned_folder_for_delete(record: &TorrentRecord) -> std::result::Result<PathBu
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err("путь папки торрента некорректен");
+        return Err(pick(
+            lang,
+            "путь папки торрента некорректен",
+            "the torrent folder path is invalid",
+        ));
     }
-    let abs_root = std::path::absolute(root).map_err(|_| "путь папки загрузок некорректен")?;
-    let abs_folder = std::path::absolute(folder).map_err(|_| "путь папки торрента некорректен")?;
+    let abs_root = std::path::absolute(root).map_err(|_| {
+        pick(
+            lang,
+            "путь папки загрузок некорректен",
+            "the download folder path is invalid",
+        )
+    })?;
+    let abs_folder = std::path::absolute(folder).map_err(|_| {
+        pick(
+            lang,
+            "путь папки торрента некорректен",
+            "the torrent folder path is invalid",
+        )
+    })?;
     if abs_folder.parent() != Some(abs_root.as_path()) {
-        return Err("папка торрента вне папки загрузок");
+        return Err(pick(
+            lang,
+            "папка торрента вне папки загрузок",
+            "the torrent folder is outside the download folder",
+        ));
     }
     let Some(name) = abs_folder.file_name().and_then(|n| n.to_str()) else {
-        return Err("путь папки торрента некорректен");
+        return Err(pick(
+            lang,
+            "путь папки торрента некорректен",
+            "the torrent folder path is invalid",
+        ));
     };
     let base = sanitize_folder_name(&record.name);
     let exact = name == base;
@@ -243,7 +332,11 @@ fn owned_folder_for_delete(record: &TorrentRecord) -> std::result::Result<PathBu
         .and_then(|rest| rest.strip_suffix(')'))
         .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
     if !exact && !numbered {
-        return Err("имя папки не совпадает с торрентом");
+        return Err(pick(
+            lang,
+            "имя папки не совпадает с торрентом",
+            "the folder name does not match the torrent",
+        ));
     }
     if abs_folder.exists()
         && abs_folder
@@ -251,7 +344,11 @@ fn owned_folder_for_delete(record: &TorrentRecord) -> std::result::Result<PathBu
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false)
     {
-        return Err("папка торрента является ссылкой");
+        return Err(pick(
+            lang,
+            "папка торрента является ссылкой",
+            "the torrent folder is a link",
+        ));
     }
     Ok(abs_folder)
 }
@@ -263,14 +360,22 @@ struct Row {
     restore_error: Option<String>,
     folder_exists: bool,
     folder_checked_at: Instant,
+    auto_paused: bool,
+}
+
+struct PendingFile {
+    index: usize,
+    name: String,
+    length: u64,
+    selected: bool,
 }
 
 struct PendingTorrent {
     label: String,
     name: String,
     info_hash: String,
-    total_bytes: u64,
     bytes: Vec<u8>,
+    files: Vec<PendingFile>,
 }
 
 struct PendingAdd {
@@ -281,14 +386,31 @@ struct PendingAdd {
 
 impl PendingAdd {
     fn view(&self) -> PendingAddView {
+        let mut total_bytes = 0u64;
+        let mut all_total_bytes = 0u64;
+        let mut files = Vec::new();
+        for (torrent_index, item) in self.items.iter().enumerate() {
+            for file in &item.files {
+                all_total_bytes = all_total_bytes.saturating_add(file.length);
+                if file.selected {
+                    total_bytes = total_bytes.saturating_add(file.length);
+                }
+                files.push(PendingFileView {
+                    torrent_index,
+                    file_index: file.index,
+                    name: file.name.clone(),
+                    length: file.length,
+                    selected: file.selected,
+                });
+            }
+        }
         PendingAddView {
             names: self.items.iter().map(|item| item.name.clone()).collect(),
-            total_bytes: self
-                .items
-                .iter()
-                .fold(0u64, |acc, item| acc.saturating_add(item.total_bytes)),
+            total_bytes,
+            all_total_bytes,
             folder: self.folder.clone(),
             error: self.error.clone(),
+            files,
         }
     }
 }
@@ -297,6 +419,8 @@ struct Engine {
     data_dir: PathBuf,
     download_dir: PathBuf,
     tuning: TuningProfile,
+    speed: SpeedSettings,
+    language: Language,
     session: Option<Arc<Session>>,
     rows: Vec<Row>,
     pending_add: Option<PendingAdd>,
@@ -333,6 +457,8 @@ async fn run_engine(
         data_dir: cfg.data_dir,
         download_dir: cfg.download_dir,
         tuning: cfg.tuning,
+        speed: cfg.speed.sanitized(),
+        language: cfg.language,
         session: None,
         rows: Vec::new(),
         pending_add: None,
@@ -348,7 +474,7 @@ async fn run_engine(
     engine.initialize().await;
 
     loop {
-        let active = engine.snapshot.lock().unwrap().is_active();
+        let active = engine.snapshot.lock().unwrap().is_active() || engine.has_live_rows();
         let next_tick = tokio::time::Instant::now()
             + tick_delay(engine.session.is_some(), active, engine.ui_hidden);
         tokio::select! {
@@ -359,8 +485,8 @@ async fn run_engine(
                 }
             }
             _ = tokio::time::sleep_until(next_tick) => {
-                if engine.session.is_some() && engine.snapshot.lock().unwrap().is_active() {
-                    engine.publish_snapshot();
+                if engine.session.is_some() && (engine.snapshot.lock().unwrap().is_active() || engine.has_live_rows()) {
+                    engine.tick().await;
                 }
             }
         }
@@ -369,7 +495,52 @@ async fn run_engine(
     engine.shutdown().await;
 }
 
-fn session_options(cfg_dir: &Path, tuning: &TuningProfile, port: u16) -> SessionOptions {
+fn kbps_to_bps(kbps: u32) -> Option<NonZeroU32> {
+    if kbps == 0 {
+        return None;
+    }
+    NonZeroU32::new(kbps.saturating_mul(1024))
+}
+
+fn limits_config(speed: &SpeedSettings) -> LimitsConfig {
+    LimitsConfig {
+        upload_bps: kbps_to_bps(speed.upload_limit_kbps),
+        download_bps: kbps_to_bps(speed.download_limit_kbps),
+    }
+}
+
+fn apply_session_limits(session: &Session, speed: &SpeedSettings) {
+    session
+        .ratelimits
+        .set_upload_bps(kbps_to_bps(speed.upload_limit_kbps));
+    session
+        .ratelimits
+        .set_download_bps(kbps_to_bps(speed.download_limit_kbps));
+}
+
+fn should_pause_finished(
+    pause_on_complete: bool,
+    ratio_limit: Option<f64>,
+    uploaded_bytes: u64,
+    downloaded_bytes: u64,
+) -> bool {
+    if pause_on_complete {
+        return true;
+    }
+    match ratio_limit {
+        Some(limit) if limit > 0.0 => {
+            uploaded_bytes as f64 / downloaded_bytes.max(1) as f64 >= limit
+        }
+        _ => false,
+    }
+}
+
+fn session_options(
+    cfg_dir: &Path,
+    tuning: &TuningProfile,
+    speed: &SpeedSettings,
+    port: u16,
+) -> SessionOptions {
     SessionOptions {
         dht: Some(DhtSessionConfig {
             persistence: Some(DhtPersistenceConfig {
@@ -407,7 +578,7 @@ fn session_options(cfg_dir: &Path, tuning: &TuningProfile, port: u16) -> Session
         concurrent_init_limit: Some(tuning.concurrent_init),
         runtime_worker_threads: Some(tuning.blocking_threads),
         root_span: None,
-        ratelimits: Default::default(),
+        ratelimits: limits_config(speed),
         blocklist_url: None,
         allowlist_url: None,
         trackers: Default::default(),
@@ -418,21 +589,28 @@ fn session_options(cfg_dir: &Path, tuning: &TuningProfile, port: u16) -> Session
     }
 }
 
-async fn open_session(data_dir: &Path, tuning: &TuningProfile) -> Result<Arc<Session>> {
+async fn open_session(
+    data_dir: &Path,
+    tuning: &TuningProfile,
+    speed: &SpeedSettings,
+) -> Result<Arc<Session>> {
     // The session's default output folder is never used: every torrent gets
     // its own personal folder via AddTorrentOptions.output_folder.
     match Session::new_with_opts(
         data_dir.to_path_buf(),
-        session_options(data_dir, tuning, 42413),
+        session_options(data_dir, tuning, speed, 42413),
     )
     .await
     {
         Ok(session) => Ok(session),
         Err(first) => {
             warn!(error = %short_error(&first), "port 42413 unavailable, retrying with a free port");
-            Session::new_with_opts(data_dir.to_path_buf(), session_options(data_dir, tuning, 0))
-                .await
-                .with_context(|| format!("не удалось открыть порт 42413: {}", short_error(&first)))
+            Session::new_with_opts(
+                data_dir.to_path_buf(),
+                session_options(data_dir, tuning, speed, 0),
+            )
+            .await
+            .with_context(|| format!("не удалось открыть порт 42413: {}", short_error(&first)))
         }
     }
 }
@@ -446,6 +624,7 @@ async fn add_torrent_to_session(
     bytes: &Bytes,
     folder: &Path,
     paused: bool,
+    only_files: Option<&[usize]>,
 ) -> Result<ManagedHandle> {
     let response = session
         .add_torrent(
@@ -454,6 +633,7 @@ async fn add_torrent_to_session(
                 output_folder: Some(folder.to_string_lossy().into_owned()),
                 overwrite: true,
                 paused,
+                only_files: only_files.map(|files| files.to_vec()),
                 ..Default::default()
             }),
         )
@@ -461,10 +641,21 @@ async fn add_torrent_to_session(
     response.into_handle().ok_or_else(unknown_error)
 }
 
-fn read_pending_torrent(path: &Path, label: &str) -> std::result::Result<PendingTorrent, String> {
-    let bad_file = || format!("«{label}» не открылся: это не .torrent или файл повреждён");
-    let bytes =
-        fs::read(path).map_err(|_| format!("«{label}» не открылся: не удалось прочитать файл"))?;
+fn read_pending_torrent(
+    path: &Path,
+    label: &str,
+    lang: Language,
+) -> std::result::Result<PendingTorrent, String> {
+    let bad_file = || match lang {
+        Language::Russian => format!("«{label}» не открылся: это не .torrent или файл повреждён"),
+        Language::English => {
+            format!("{label} could not be opened: not a .torrent or the file is damaged")
+        }
+    };
+    let bytes = fs::read(path).map_err(|_| match lang {
+        Language::Russian => format!("«{label}» не открылся: не удалось прочитать файл"),
+        Language::English => format!("{label} could not be opened: unable to read the file"),
+    })?;
     let meta = torrent_from_bytes(&bytes).map_err(|_| bad_file())?;
     let info_hash = meta.info_hash.as_string();
     let validated = meta.info.data.validate().map_err(|_| bad_file())?;
@@ -473,13 +664,23 @@ fn read_pending_torrent(path: &Path, label: &str) -> std::result::Result<Pending
         .map(|n| n.into_owned())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| label.strip_suffix(".torrent").unwrap_or(label).to_owned());
-    let total_bytes = validated.lengths().total_length();
+    let files: Vec<PendingFile> = validated
+        .iter_file_details()
+        .enumerate()
+        .filter(|(_, file)| !file.attrs().padding)
+        .map(|(index, file)| PendingFile {
+            index,
+            name: file.filename.to_string(),
+            length: file.len,
+            selected: true,
+        })
+        .collect();
     Ok(PendingTorrent {
         label: label.to_owned(),
         name,
         info_hash,
-        total_bytes,
         bytes,
+        files,
     })
 }
 
@@ -508,14 +709,26 @@ impl Engine {
 
         if let Err(err) = validate_writable_dir(&self.data_dir) {
             self.set_fatal(
-                "Не удалось открыть данные RustLoad",
+                pick(
+                    self.language,
+                    "Не удалось открыть данные RustLoad",
+                    "Could not open RustLoad data",
+                ),
                 short_error(&err),
                 false,
             );
             return;
         }
         if let Err(err) = check_download_dir_ready(&self.download_dir) {
-            self.set_fatal("Папка загрузок недоступна", short_error(&err), true);
+            self.set_fatal(
+                pick(
+                    self.language,
+                    "Папка загрузок недоступна",
+                    "Download folder is unavailable",
+                ),
+                short_error(&err),
+                true,
+            );
             return;
         }
 
@@ -534,10 +747,18 @@ impl Engine {
             return;
         }
 
-        let session = match open_session(&self.data_dir, &self.tuning).await {
+        let session = match open_session(&self.data_dir, &self.tuning, &self.speed).await {
             Ok(session) => session,
             Err(err) => {
-                self.set_fatal("Не удалось запустить загрузчик", short_error(&err), false);
+                self.set_fatal(
+                    pick(
+                        self.language,
+                        "Не удалось запустить загрузчик",
+                        "Could not start the engine",
+                    ),
+                    short_error(&err),
+                    false,
+                );
                 return;
             }
         };
@@ -562,6 +783,7 @@ impl Engine {
                             &Bytes::from(bytes),
                             &record.output_folder,
                             record.paused,
+                            record.only_files.as_deref(),
                         )
                         .await
                         {
@@ -582,7 +804,14 @@ impl Engine {
                         }
                     }
                     Err(_) => {
-                        restore_error = Some("Файл торрента не найден".to_owned());
+                        restore_error = Some(
+                            pick(
+                                self.language,
+                                "Файл торрента не найден",
+                                "Torrent file not found",
+                            )
+                            .to_owned(),
+                        );
                         if !record.had_error {
                             record.had_error = true;
                             state_changed = true;
@@ -602,6 +831,7 @@ impl Engine {
                         &Bytes::from(bytes),
                         &record.output_folder,
                         false,
+                        record.only_files.as_deref(),
                     )
                     .await
                     {
@@ -637,6 +867,17 @@ impl Engine {
             }
 
             let folder_exists = record.output_folder.is_dir();
+            let auto_paused = record.paused
+                && handle.as_ref().is_some_and(|h| {
+                    let stats = h.stats();
+                    stats.finished
+                        && should_pause_finished(
+                            self.speed.pause_on_complete,
+                            self.speed.stop_seed_ratio,
+                            stats.uploaded_bytes,
+                            stats.progress_bytes,
+                        )
+                });
             rows.push(Row {
                 record,
                 handle,
@@ -644,18 +885,22 @@ impl Engine {
                 restore_error,
                 folder_exists,
                 folder_checked_at: Instant::now(),
+                auto_paused,
             });
         }
 
         for (hash, handle) in restored {
             let record = TorrentRecord {
                 info_hash: hash,
-                name: handle.name().unwrap_or_else(|| "Торрент".to_owned()),
+                name: handle
+                    .name()
+                    .unwrap_or_else(|| pick(self.language, "Торрент", "Torrent").to_owned()),
                 output_folder: handle.output_folder().to_path_buf(),
                 torrent_file: String::new(),
                 paused: matches!(handle.stats().state, TorrentStatsState::Paused),
                 had_error: false,
                 download_root: None,
+                only_files: handle.only_files(),
             };
             let folder_exists = record.output_folder.is_dir();
             rows.push(Row {
@@ -665,6 +910,7 @@ impl Engine {
                 restore_error: None,
                 folder_exists,
                 folder_checked_at: Instant::now(),
+                auto_paused: false,
             });
             state_changed = true;
         }
@@ -706,12 +952,32 @@ impl Engine {
                 self.set_pending_folder(dir);
                 self.publish_snapshot();
             }
+            EngineCommand::SetPendingFile {
+                torrent_index,
+                file_index,
+                selected,
+            } => {
+                self.set_pending_file(torrent_index, file_index, selected);
+                self.publish_snapshot();
+            }
+            EngineCommand::SetPendingAll(selected) => {
+                self.set_pending_all(selected);
+                self.publish_snapshot();
+            }
             EngineCommand::Pause(hash) => {
                 self.pause(&hash).await;
                 self.publish_snapshot();
             }
             EngineCommand::Resume(hash) => {
                 self.resume(&hash).await;
+                self.publish_snapshot();
+            }
+            EngineCommand::PauseAll => {
+                self.pause_all().await;
+                self.publish_snapshot();
+            }
+            EngineCommand::ResumeAll => {
+                self.resume_all().await;
                 self.publish_snapshot();
             }
             EngineCommand::Retry(hash) => {
@@ -733,14 +999,20 @@ impl Engine {
                     match validate_writable_dir(&dir) {
                         Ok(()) => self.download_dir = dir,
                         Err(err) => {
-                            self.banner = Some(Banner::error(format!(
-                                "Папка недоступна для записи: {}",
-                                short_error(&err)
-                            )));
+                            self.banner =
+                                Some(Banner::error(format_destination_error(self.language, &err)));
                         }
                     }
                     self.publish_snapshot();
                 }
+            }
+            EngineCommand::UpdateSettings { speed, language } => {
+                self.speed = speed.sanitized();
+                self.language = language;
+                if let Some(session) = &self.session {
+                    apply_session_limits(session, &self.speed);
+                }
+                self.publish_snapshot();
             }
             EngineCommand::SetUiHidden(hidden) => {
                 self.ui_hidden = hidden;
@@ -782,14 +1054,179 @@ impl Engine {
             return Ok(session.clone());
         }
         self.wants_session = true;
-        match open_session(&self.data_dir, &self.tuning).await {
+        match open_session(&self.data_dir, &self.tuning, &self.speed).await {
             Ok(session) => {
                 self.session = Some(session.clone());
                 Ok(session)
             }
             Err(err) => {
-                self.set_fatal("Не удалось запустить загрузчик", short_error(&err), false);
+                self.set_fatal(
+                    pick(
+                        self.language,
+                        "Не удалось запустить загрузчик",
+                        "Could not start the engine",
+                    ),
+                    short_error(&err),
+                    false,
+                );
                 Err(())
+            }
+        }
+    }
+
+    fn has_live_rows(&self) -> bool {
+        self.rows.iter().any(|row| {
+            !row.record.paused
+                && row
+                    .handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.stats().live.is_some())
+        })
+    }
+
+    async fn tick(&mut self) {
+        self.apply_auto_pauses().await;
+        self.publish_snapshot();
+    }
+
+    async fn apply_auto_pauses(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let pause_on_complete = self.speed.pause_on_complete;
+        let ratio_limit = self.speed.stop_seed_ratio;
+        if !pause_on_complete && ratio_limit.is_none() {
+            return;
+        }
+        let mut changed = false;
+        for row in &mut self.rows {
+            if row.record.paused {
+                continue;
+            }
+            let Some(handle) = row.handle.clone() else {
+                continue;
+            };
+            let stats = handle.stats();
+            if !stats.finished {
+                continue;
+            }
+            if !should_pause_finished(
+                pause_on_complete,
+                ratio_limit,
+                stats.uploaded_bytes,
+                stats.progress_bytes,
+            ) {
+                continue;
+            }
+            match session.pause(&handle).await {
+                Ok(()) => {
+                    row.record.paused = true;
+                    row.auto_paused = true;
+                    changed = true;
+                }
+                Err(err) => {
+                    warn!(error = %short_error(&err), "failed to auto-pause finished torrent");
+                }
+            }
+        }
+        if changed {
+            self.save_rows();
+        }
+    }
+
+    async fn pause_all(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mut changed = false;
+        for row in &mut self.rows {
+            if row.record.paused {
+                continue;
+            }
+            let Some(handle) = row.handle.clone() else {
+                continue;
+            };
+            let active = matches!(
+                handle.stats().state,
+                TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+            );
+            if !active {
+                continue;
+            }
+            match session.pause(&handle).await {
+                Ok(()) => {
+                    row.record.paused = true;
+                    changed = true;
+                }
+                Err(err) => {
+                    warn!(error = %short_error(&err), "failed to pause torrent");
+                }
+            }
+        }
+        if changed {
+            self.save_rows();
+        }
+    }
+
+    async fn resume_all(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mut changed = false;
+        for row in &mut self.rows {
+            if !row.record.paused {
+                continue;
+            }
+            let Some(handle) = row.handle.clone() else {
+                continue;
+            };
+            let stats = handle.stats();
+            // Completed torrents paused by the seeding rules or by "pause on
+            // complete" stay stopped so "Resume all" cannot bypass them.
+            if stats.finished {
+                continue;
+            }
+            let paused = matches!(
+                stats.state,
+                TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
+            );
+            if !paused {
+                continue;
+            }
+            match session.unpause(&handle).await {
+                Ok(()) => {
+                    row.record.paused = false;
+                    changed = true;
+                }
+                Err(err) => {
+                    warn!(error = %short_error(&err), "failed to resume torrent");
+                }
+            }
+        }
+        if changed {
+            self.save_rows();
+        }
+    }
+
+    fn set_pending_file(&mut self, torrent_index: usize, file_index: usize, selected: bool) {
+        let Some(pending) = self.pending_add.as_mut() else {
+            return;
+        };
+        let Some(item) = pending.items.get_mut(torrent_index) else {
+            return;
+        };
+        if let Some(file) = item.files.iter_mut().find(|f| f.index == file_index) {
+            file.selected = selected;
+        }
+    }
+
+    fn set_pending_all(&mut self, selected: bool) {
+        let Some(pending) = self.pending_add.as_mut() else {
+            return;
+        };
+        for item in &mut pending.items {
+            for file in &mut item.files {
+                file.selected = selected;
             }
         }
     }
@@ -799,7 +1236,11 @@ impl Engine {
             return;
         }
         if self.fatal.is_some() {
-            self.banner = Some(Banner::error("Загрузчик ещё не готов. Повторите попытку"));
+            self.banner = Some(Banner::error(pick(
+                self.language,
+                "Загрузчик ещё не готов. Повторите попытку",
+                "The engine is not ready yet. Try again",
+            )));
             return;
         }
         let total = paths.len();
@@ -813,7 +1254,7 @@ impl Engine {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            match read_pending_torrent(&path, &label) {
+            match read_pending_torrent(&path, &label, self.language) {
                 Ok(item) => {
                     let known = self.row_index(&item.info_hash).is_some()
                         || fresh.iter().any(|p| p.info_hash == item.info_hash)
@@ -835,18 +1276,42 @@ impl Engine {
 
         if !failed.is_empty() {
             let text = if total == 1 {
-                single_error.unwrap_or_else(|| "Не удалось открыть файл".to_owned())
+                single_error.unwrap_or_else(|| {
+                    pick(
+                        self.language,
+                        "Не удалось открыть файл",
+                        "Could not open the file",
+                    )
+                    .to_owned()
+                })
             } else {
-                let names: Vec<String> = failed.iter().map(|n| format!("«{n}»")).collect();
-                format!(
-                    "Не удалось открыть {} файлов: {}",
-                    failed.len(),
-                    names.join(", ")
-                )
+                let names: Vec<String> = failed
+                    .iter()
+                    .map(|n| quote_name(self.language, n))
+                    .collect();
+                match self.language {
+                    Language::Russian => format!(
+                        "Не удалось открыть {} файлов: {}",
+                        failed.len(),
+                        names.join(", ")
+                    ),
+                    Language::English => format!(
+                        "Could not open {} files: {}",
+                        failed.len(),
+                        names.join(", ")
+                    ),
+                }
             };
             self.banner = Some(Banner::error(text));
         } else if let Some(hash) = duplicate {
-            self.banner = Some(Banner::highlight("Этот торрент уже в списке", hash));
+            self.banner = Some(Banner::highlight(
+                pick(
+                    self.language,
+                    "Этот торрент уже в списке",
+                    "This torrent is already in the list",
+                ),
+                hash,
+            ));
         }
 
         if fresh.is_empty() {
@@ -895,10 +1360,7 @@ impl Engine {
                 pending.error = None;
             }
             Err(err) => {
-                pending.error = Some(format!(
-                    "Папка недоступна для записи: {}",
-                    short_error(&err)
-                ));
+                pending.error = Some(format_destination_error(self.language, &err));
             }
         }
     }
@@ -908,15 +1370,16 @@ impl Engine {
             return;
         };
         if self.fatal.is_some() {
-            self.banner = Some(Banner::error("Загрузчик ещё не готов. Повторите попытку"));
+            self.banner = Some(Banner::error(pick(
+                self.language,
+                "Загрузчик ещё не готов. Повторите попытку",
+                "The engine is not ready yet. Try again",
+            )));
             return;
         }
         if let Err(err) = ensure_dir_writable(&pending.folder) {
             warn!(error = %short_error(&err), "failed to prepare destination folder");
-            pending.error = Some(format!(
-                "Папка недоступна для записи: {}",
-                short_error(&err)
-            ));
+            pending.error = Some(format_destination_error(self.language, &err));
             self.pending_add = Some(pending);
             return;
         }
@@ -929,17 +1392,43 @@ impl Engine {
         let mut failed: Vec<String> = Vec::new();
         let mut single_error: Option<String> = None;
         let mut added = false;
+        let lang = self.language;
 
         for item in pending.items {
             if self.row_index(&item.info_hash).is_some() {
                 continue;
             }
+            let selected: Vec<usize> = item
+                .files
+                .iter()
+                .filter(|file| file.selected)
+                .map(|file| file.index)
+                .collect();
+            if selected.is_empty() {
+                failed.push(item.label);
+                single_error =
+                    Some(pick(lang, "Не выбран ни один файл", "No files selected").to_owned());
+                continue;
+            }
+            let all_selected = item.files.iter().all(|file| file.selected);
+            let only_files = if all_selected { None } else { Some(selected) };
+            let selected_total: u64 = item
+                .files
+                .iter()
+                .filter(|file| file.selected)
+                .fold(0u64, |acc, file| acc.saturating_add(file.length));
             let folder = unique_folder_path(&root, &sanitize_folder_name(&item.name));
             if let Err(err) = ensure_dir_writable(&folder) {
                 warn!(error = %short_error(&err), "failed to prepare torrent folder");
                 failed.push(item.label);
-                single_error =
-                    Some("Не удалось начать загрузку: папка недоступна для записи".to_owned());
+                single_error = Some(
+                    pick(
+                        lang,
+                        "Не удалось начать загрузку: папка недоступна для записи",
+                        "Could not start the download: folder is not writable",
+                    )
+                    .to_owned(),
+                );
                 continue;
             }
             let cached_rel = match cache_torrent(&self.data_dir, &item.info_hash, &item.bytes) {
@@ -947,13 +1436,14 @@ impl Engine {
                 Err(err) => {
                     let _ = fs::remove_dir_all(&folder);
                     failed.push(item.label);
-                    single_error =
-                        Some(format!("Не удалось начать загрузку: {}", short_error(&err)));
+                    single_error = Some(start_download_error(lang, &err));
                     continue;
                 }
             };
             let payload = Bytes::from(item.bytes);
-            match add_torrent_to_session(&session, &payload, &folder, false).await {
+            match add_torrent_to_session(&session, &payload, &folder, false, only_files.as_deref())
+                .await
+            {
                 Ok(handle) => {
                     let record = TorrentRecord {
                         info_hash: item.info_hash,
@@ -963,16 +1453,18 @@ impl Engine {
                         paused: false,
                         had_error: false,
                         download_root: Some(root.clone()),
+                        only_files,
                     };
                     self.rows.insert(
                         0,
                         Row {
                             record,
                             handle: Some(handle),
-                            saved_total_bytes: item.total_bytes,
+                            saved_total_bytes: selected_total,
                             restore_error: None,
                             folder_exists: true,
                             folder_checked_at: Instant::now(),
+                            auto_paused: false,
                         },
                     );
                     added = true;
@@ -981,8 +1473,7 @@ impl Engine {
                     let _ = fs::remove_dir_all(&folder);
                     let _ = fs::remove_file(self.data_dir.join(&cached_rel));
                     failed.push(item.label);
-                    single_error =
-                        Some(format!("Не удалось начать загрузку: {}", short_error(&err)));
+                    single_error = Some(start_download_error(lang, &err));
                 }
             }
         }
@@ -991,14 +1482,28 @@ impl Engine {
         }
         if !failed.is_empty() {
             let text = if total == 1 {
-                single_error.unwrap_or_else(|| "Не удалось начать загрузку".to_owned())
+                single_error.unwrap_or_else(|| {
+                    pick(
+                        lang,
+                        "Не удалось начать загрузку",
+                        "Could not start the download",
+                    )
+                    .to_owned()
+                })
             } else {
-                let names: Vec<String> = failed.iter().map(|n| format!("«{n}»")).collect();
-                format!(
-                    "Не удалось начать {} загрузок: {}",
-                    failed.len(),
-                    names.join(", ")
-                )
+                let names: Vec<String> = failed.iter().map(|n| quote_name(lang, n)).collect();
+                match lang {
+                    Language::Russian => format!(
+                        "Не удалось начать {} загрузок: {}",
+                        failed.len(),
+                        names.join(", ")
+                    ),
+                    Language::English => format!(
+                        "Could not start {} downloads: {}",
+                        failed.len(),
+                        names.join(", ")
+                    ),
+                }
             };
             self.banner = Some(Banner::error(text));
         }
@@ -1051,12 +1556,14 @@ impl Engine {
             return;
         };
         let record = self.rows[idx].record.clone();
+        let lang = self.language;
         let bytes = match read_cached_torrent(&self.data_dir, &record) {
             Ok(bytes) => bytes,
             Err(_) => {
+                let message = pick(lang, "Файл торрента не найден", "Torrent file not found");
                 self.rows[idx].record.had_error = true;
-                self.rows[idx].restore_error = Some("Файл торрента не найден".to_owned());
-                self.banner = Some(Banner::error("Файл торрента не найден"));
+                self.rows[idx].restore_error = Some(message.to_owned());
+                self.banner = Some(Banner::error(message));
                 self.save_rows();
                 return;
             }
@@ -1067,13 +1574,24 @@ impl Engine {
 
         let folder_ready = ensure_dir_writable(&record.output_folder);
         if let Err(err) = folder_ready {
-            let message = "Папка недоступна для записи".to_owned();
+            let message = pick(
+                lang,
+                "Папка недоступна для записи",
+                "Folder is not writable",
+            );
             self.rows[idx].record.had_error = true;
-            self.rows[idx].restore_error = Some(message.clone());
-            self.banner = Some(Banner::error(format!(
-                "Не удалось повторить загрузку: {message}: {}",
-                short_error(&err)
-            )));
+            self.rows[idx].restore_error = Some(message.to_owned());
+            let text = match lang {
+                Language::Russian => format!(
+                    "Не удалось повторить загрузку: {message}: {}",
+                    short_error(&err)
+                ),
+                Language::English => format!(
+                    "Could not retry the download: {message}: {}",
+                    short_error(&err)
+                ),
+            };
+            self.banner = Some(Banner::error(text));
             self.save_rows();
             return;
         }
@@ -1086,8 +1604,14 @@ impl Engine {
             warn!(error = %short_error(&err), "failed to delete failed torrent before retry");
         }
 
-        match add_torrent_to_session(&session, &Bytes::from(bytes), &record.output_folder, false)
-            .await
+        match add_torrent_to_session(
+            &session,
+            &Bytes::from(bytes),
+            &record.output_folder,
+            false,
+            record.only_files.as_deref(),
+        )
+        .await
         {
             Ok(handle) => {
                 let row = &mut self.rows[idx];
@@ -1103,9 +1627,15 @@ impl Engine {
                 let row = &mut self.rows[idx];
                 row.record.had_error = true;
                 row.restore_error = Some(message.clone());
-                self.banner = Some(Banner::error(format!(
-                    "Не удалось повторить загрузку: {message}"
-                )));
+                let text = match lang {
+                    Language::Russian => {
+                        format!("Не удалось повторить загрузку: {message}")
+                    }
+                    Language::English => {
+                        format!("Could not retry the download: {message}")
+                    }
+                };
+                self.banner = Some(Banner::error(text));
                 self.save_rows();
             }
         }
@@ -1127,20 +1657,30 @@ impl Engine {
             warn!(error = %short_error(&err), "refused to delete torrent cache");
         }
         self.save_rows();
+        let lang = self.language;
         if delete_files {
-            match owned_folder_for_delete(&removed.record) {
+            match owned_folder_for_delete(&removed.record, lang) {
                 Ok(folder) => {
                     if folder.is_dir()
                         && let Err(err) = fs::remove_dir_all(&folder)
                     {
-                        self.banner = Some(Banner::error(format!(
-                            "Не удалось удалить файлы: {}",
-                            short_error(&err.into())
-                        )));
+                        let text = match lang {
+                            Language::Russian => {
+                                format!("Не удалось удалить файлы: {}", short_error(&err.into()))
+                            }
+                            Language::English => {
+                                format!("Could not delete the files: {}", short_error(&err.into()))
+                            }
+                        };
+                        self.banner = Some(Banner::error(text));
                     }
                 }
                 Err(reason) => {
-                    self.banner = Some(Banner::error(format!("Файлы не удалены: {reason}")));
+                    let text = match lang {
+                        Language::Russian => format!("Файлы не удалены: {reason}"),
+                        Language::English => format!("Files were not deleted: {reason}"),
+                    };
+                    self.banner = Some(Banner::error(text));
                 }
             }
         }
@@ -1176,12 +1716,18 @@ impl Engine {
                         TorrentStatsState::Initializing { paused: false } => {
                             TorrentStatus::Connecting
                         }
+                        TorrentStatsState::Paused if stats.finished && row.auto_paused => {
+                            TorrentStatus::Completed
+                        }
                         TorrentStatsState::Paused => TorrentStatus::Paused,
                         TorrentStatsState::Error => TorrentStatus::Error(
                             row.restore_error
                                 .clone()
                                 .or_else(|| stats.error.clone())
-                                .unwrap_or_else(|| "Ошибка загрузки".to_owned()),
+                                .unwrap_or_else(|| {
+                                    pick(self.language, "Ошибка загрузки", "Download error")
+                                        .to_owned()
+                                }),
                         ),
                         TorrentStatsState::Live => {
                             let raw = RawStats {
@@ -1213,10 +1759,14 @@ impl Engine {
                     (status, speed, peers, eta, stats.progress_bytes, total)
                 }
                 None => {
-                    let message = row
-                        .restore_error
-                        .clone()
-                        .unwrap_or_else(|| "Файл торрента не найден".to_owned());
+                    let message = row.restore_error.clone().unwrap_or_else(|| {
+                        pick(
+                            self.language,
+                            "Файл торрента не найден",
+                            "Torrent file not found",
+                        )
+                        .to_owned()
+                    });
                     if !row.record.had_error {
                         row.record.had_error = true;
                         state_changed = true;
@@ -1258,8 +1808,9 @@ impl Engine {
             banner: self.banner.clone(),
             fatal: self.fatal.clone(),
             download_dir: self.download_dir.clone(),
-            tuning_line: self.tuning.footer_line(),
+            tuning_line: self.tuning.footer_line(self.language),
             wake_seq: self.wake_seq,
+            lang: self.language,
         };
         let changed = {
             let mut guard = self.snapshot.lock().unwrap();
@@ -1323,6 +1874,8 @@ mod tests {
             data_dir: data.to_path_buf(),
             download_dir: downloads.to_path_buf(),
             tuning: tuning_for_test(),
+            speed: SpeedSettings::default(),
+            language: Language::Russian,
         }
     }
 
@@ -1758,6 +2311,234 @@ mod tests {
     }
 
     #[test]
+    fn pause_all_and_resume_all_toggle_downloads() {
+        let tmp = TempDir::new("engine-pause-all");
+        let data = tmp.join("data");
+        let downloads = tmp.join("downloads");
+        let seed_root = tmp.join("seed");
+        write_file(&seed_root.join("file.bin"), b"hello rustload");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bytes = rt.block_on(async {
+            let res = librqbit::create_torrent(
+                &seed_root,
+                librqbit::CreateTorrentOptions {
+                    name: Some("Offline pause"),
+                    trackers: vec!["http://127.0.0.1:1/announce".to_owned()],
+                    piece_length: Some(16384),
+                },
+                &librqbit::spawn_utils::BlockingSpawner::new(1),
+            )
+            .await
+            .unwrap();
+            res.as_bytes().unwrap().to_vec()
+        });
+        let torrent = tmp.join("pause.torrent");
+        write_file(&torrent, &bytes);
+
+        let handle = EngineHandle::spawn(engine_config(&data, &downloads), Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(20), |s| {
+            s.load == LoadState::Ready
+        });
+        add_and_confirm(&handle, vec![torrent]);
+        wait_until(&handle, Duration::from_secs(20), |s| {
+            s.torrents.len() == 1 && s.pending_add.is_none()
+        });
+        handle.send(EngineCommand::PauseAll);
+        let paused = wait_until(&handle, Duration::from_secs(10), |s| {
+            s.torrents
+                .first()
+                .is_some_and(|t| t.status == TorrentStatus::Paused)
+        });
+        assert_eq!(paused.torrents.len(), 1);
+        handle.send(EngineCommand::ResumeAll);
+        wait_until(&handle, Duration::from_secs(10), |s| {
+            s.torrents
+                .first()
+                .is_some_and(|t| t.status != TorrentStatus::Paused)
+        });
+        handle.send(EngineCommand::PauseAll);
+        wait_until(&handle, Duration::from_secs(10), |s| {
+            s.torrents
+                .first()
+                .is_some_and(|t| t.status == TorrentStatus::Paused)
+        });
+        handle.shutdown();
+    }
+
+    #[test]
+    fn seeding_rules_decide_auto_pause() {
+        assert!(should_pause_finished(true, None, 0, 100));
+        assert!(!should_pause_finished(false, None, 500, 100));
+        assert!(should_pause_finished(false, Some(1.5), 150, 100));
+        assert!(!should_pause_finished(false, Some(1.5), 149, 100));
+        assert!(!should_pause_finished(false, Some(0.0), 500, 100));
+    }
+
+    #[test]
+    fn selected_files_only_are_downloaded_and_restored() {
+        let tmp = TempDir::new("engine-selected-files");
+        let seed_root = tmp.join("seed");
+        let keep = payload_bytes();
+        let skip = vec![0xA5u8; 64 * 1024];
+        write_file(&seed_root.join("keep.bin"), &keep);
+        write_file(&seed_root.join("skip.bin"), &skip);
+        let leech_data = tmp.join("leech-data");
+        let leech_downloads = tmp.join("leech-downloads");
+
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let tracker = Tracker::start(peers.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (torrent_bytes, info_hash, seed_session) = rt.block_on(async {
+            let res = librqbit::create_torrent(
+                &seed_root,
+                librqbit::CreateTorrentOptions {
+                    name: Some("Два файла"),
+                    trackers: vec![format!("http://{}/announce", tracker.addr)],
+                    piece_length: Some(16384),
+                },
+                &librqbit::spawn_utils::BlockingSpawner::new(2),
+            )
+            .await
+            .unwrap();
+            let bytes = res.as_bytes().unwrap().to_vec();
+            let info_hash = res.info_hash().as_string();
+            let session = librqbit::Session::new_with_opts(
+                seed_root.clone(),
+                librqbit::SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    fastresume: false,
+                    listen: Some(librqbit::ListenerOptions {
+                        mode: librqbit::ListenerMode::TcpOnly,
+                        listen_addr: "127.0.0.1:0".parse().unwrap(),
+                        enable_upnp_port_forwarding: false,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let handle = session
+                .add_torrent(
+                    librqbit::AddTorrent::from_bytes(bytes.clone()),
+                    Some(librqbit::AddTorrentOptions {
+                        output_folder: Some(seed_root.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            handle.wait_until_initialized().await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handle.stats().finished && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(handle.stats().finished, "seeder did not finish checking");
+            peers
+                .lock()
+                .unwrap()
+                .push(session.listen_addr().expect("seeder listen addr"));
+            (bytes, info_hash, session)
+        });
+        let torrent = tmp.join("two.torrent");
+        write_file(&torrent, &torrent_bytes);
+
+        let handle = EngineHandle::spawn(
+            engine_config(&leech_data, &leech_downloads),
+            Arc::new(|| {}),
+        );
+        wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+        });
+        handle.send(EngineCommand::AddPaths(vec![torrent]));
+        let prompt = wait_until(&handle, Duration::from_secs(10), |s| {
+            s.pending_add.is_some()
+        });
+        let pending = prompt.pending_add.unwrap();
+        assert_eq!(pending.files.len(), 2);
+        assert_eq!(pending.total_bytes, (keep.len() + skip.len()) as u64);
+        let skip_index = pending
+            .files
+            .iter()
+            .find(|file| file.name.ends_with("skip.bin"))
+            .expect("skip file")
+            .file_index;
+        let keep_index = pending
+            .files
+            .iter()
+            .find(|file| file.name.ends_with("keep.bin"))
+            .expect("keep file")
+            .file_index;
+        handle.send(EngineCommand::SetPendingFile {
+            torrent_index: 0,
+            file_index: skip_index,
+            selected: false,
+        });
+        let narrowed = wait_until(&handle, Duration::from_secs(10), |s| {
+            s.pending_add
+                .as_ref()
+                .is_some_and(|p| p.total_bytes == keep.len() as u64)
+        });
+        let pending = narrowed.pending_add.unwrap();
+        assert!(
+            !pending
+                .files
+                .iter()
+                .find(|file| file.file_index == skip_index)
+                .unwrap()
+                .selected
+        );
+        assert!(
+            pending
+                .files
+                .iter()
+                .find(|file| file.file_index == keep_index)
+                .unwrap()
+                .selected
+        );
+        handle.send(EngineCommand::ConfirmAdd);
+        let done = wait_until(&handle, Duration::from_secs(30), |s| {
+            s.torrents
+                .iter()
+                .any(|t| t.info_hash == info_hash && t.status == TorrentStatus::Completed)
+        });
+        let personal = leech_downloads.join("Два файла");
+        assert_eq!(done.torrents[0].output_folder, personal);
+        assert_eq!(std::fs::read(personal.join("keep.bin")).unwrap(), keep);
+        let saved = load_state(&leech_data);
+        assert_eq!(saved.torrents[0].only_files, Some(vec![keep_index]));
+        handle.shutdown();
+
+        let handle = EngineHandle::spawn(
+            engine_config(&leech_data, &leech_downloads),
+            Arc::new(|| {}),
+        );
+        let restored = wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+                && s.torrents
+                    .iter()
+                    .any(|t| t.status == TorrentStatus::Completed)
+        });
+        assert_eq!(restored.torrents.len(), 1);
+        assert_eq!(std::fs::read(personal.join("keep.bin")).unwrap(), keep);
+        handle.shutdown();
+        rt.block_on(seed_session.stop());
+        drop(tracker);
+    }
+
+    #[test]
     fn restore_handles_missing_cached_torrent() {
         let tmp = TempDir::new("engine-restore");
         let data = tmp.join("data");
@@ -1797,6 +2578,7 @@ mod tests {
                     paused: true,
                     had_error: false,
                     download_root: Some(downloads.clone()),
+                    only_files: None,
                 },
                 TorrentRecord {
                     info_hash: "deadbeef".to_owned(),
@@ -1806,6 +2588,7 @@ mod tests {
                     paused: false,
                     had_error: false,
                     download_root: None,
+                    only_files: None,
                 },
             ],
         };
@@ -1872,7 +2655,20 @@ mod tests {
     #[test]
     fn session_options_apply_speed_tuning() {
         let tuning = tuning_for_test();
-        let opts = session_options(Path::new("."), &tuning, 0);
+        let speed = SpeedSettings {
+            download_limit_kbps: 1024,
+            upload_limit_kbps: 256,
+            ..Default::default()
+        };
+        let opts = session_options(Path::new("."), &tuning, &speed, 0);
+        assert_eq!(
+            opts.ratelimits.download_bps.map(|v| v.get()),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            opts.ratelimits.upload_bps.map(|v| v.get()),
+            Some(256 * 1024)
+        );
         assert_eq!(opts.peer_limit, Some(tuning.peer_limit));
         assert_eq!(opts.concurrent_init_limit, Some(tuning.concurrent_init));
         assert_eq!(opts.runtime_worker_threads, Some(tuning.blocking_threads));
@@ -1945,6 +2741,7 @@ mod tests {
                     paused: false,
                     had_error: false,
                     download_root: Some(downloads.clone()),
+                    only_files: None,
                 }],
             },
         )

@@ -36,6 +36,8 @@ jobs:
 
       - name: Build installer
         shell: powershell
+        env:
+          RUSTLOAD_UPDATE_REPO: ${{ github.repository }}
         run: powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
       - name: Publish GitHub Release

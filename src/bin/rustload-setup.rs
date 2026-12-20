@@ -13,6 +13,7 @@ use rustload::app::theme_from_choice;
 use rustload::install::{
     InstallLayout, InstallRequest, InstallStep, association_user_choice_conflict,
     default_install_dir, detect_installed, install_app, run_uninstall_script, uninstall_survey_url,
+    update_installed_app, wait_for_process_exit,
 };
 use rustload::payload::{pack_files, read_embedded_payload};
 use rustload::setup_ui::{SetupAction, SetupStage, SetupState, draw_setup};
@@ -38,6 +39,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.first().map(String::as_str) == Some("--update") {
+        return match run_update(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                log_update(&format!("update failed: {err:#}"));
+                show_update_error(&format!("{err:#}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run_gui() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -48,6 +59,93 @@ fn main() -> ExitCode {
 }
 
 const PAYLOAD_ERROR: &str = "Повреждён установочный файл. Скачайте RustLoad-Setup.exe заново";
+
+fn log_update(line: &str) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = Path::new(&local).join("RustLoad");
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join("update.log");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{stamp} {line}")
+        });
+}
+
+#[cfg(windows)]
+fn show_update_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let title: Vec<u16> = "RustLoad"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let body: Vec<u16> = format!("RustLoad update failed:\n{message}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_update_error(_message: &str) {}
+
+/// Silent update mode: `--update <parent_pid> <target_exe> <version>`.
+/// The running app starts this updater and exits; the updater waits for it,
+/// replaces the executable and the uninstall metadata, then relaunches the
+/// new version with `--whats-new <version>`.
+fn run_update(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        anyhow::bail!("usage: rustload-setup --update <pid> <exe> <version>");
+    }
+    let pid: u32 = args[0]
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid pid"))?;
+    let target_exe = std::path::absolute(Path::new(&args[1]))?;
+    let version = args[2].trim().to_owned();
+    if version.is_empty() {
+        anyhow::bail!("empty version");
+    }
+    log_update(&format!(
+        "update start pid={pid} target={} version={version}",
+        target_exe.display()
+    ));
+    wait_for_process_exit(pid, 20_000);
+    let current = std::env::current_exe()?;
+    let payload = read_embedded_payload(&current)
+        .map_err(|_| anyhow::anyhow!("embedded installer payload is missing"))?;
+    let install_dir = target_exe
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid target path"))?;
+    let layout = InstallLayout::system(install_dir);
+    update_installed_app(&payload, &target_exe, &version, &layout)?;
+    log_update("files replaced, launching new version");
+    let mut command = Command::new(&target_exe);
+    command
+        .arg("--whats-new")
+        .arg(&version)
+        .current_dir(install_dir);
+    command
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("could not restart RustLoad: {err}"))?;
+    log_update("update finished");
+    Ok(())
+}
 
 enum InstallEvent {
     Progress { fraction: f32, step: InstallStep },

@@ -16,10 +16,11 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Settings,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 14] = [
+    pub const ALL: [Icon; 15] = [
         Icon::Folder,
         Icon::Download,
         Icon::Pause,
@@ -34,6 +35,7 @@ impl Icon {
         Icon::Minimize,
         Icon::Maximize,
         Icon::Restore,
+        Icon::Settings,
     ];
 }
 
@@ -253,6 +255,21 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             pts.extend(arc_points(pos2(18.0, 6.0), 2.0, -90.0, 90.0, 8));
             pts.push(pos2(20.0, 16.0));
             paint_path(painter, &m, &pts, width, color);
+        }
+        Icon::Settings => {
+            for (a, b) in [
+                ((21.0, 4.0), (14.0, 4.0)),
+                ((10.0, 4.0), (3.0, 4.0)),
+                ((21.0, 12.0), (12.0, 12.0)),
+                ((8.0, 12.0), (3.0, 12.0)),
+                ((21.0, 20.0), (16.0, 20.0)),
+                ((12.0, 20.0), (3.0, 20.0)),
+                ((14.0, 2.0), (14.0, 6.0)),
+                ((8.0, 10.0), (8.0, 14.0)),
+                ((16.0, 18.0), (16.0, 22.0)),
+            ] {
+                paint_line(painter, &m, a, b, width, color);
+            }
         }
     }
 }

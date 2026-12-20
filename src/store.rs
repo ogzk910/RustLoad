@@ -4,16 +4,66 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Language, system_language};
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
     Light,
     Dark,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SpeedSettings {
+    /// 0 means unlimited. Values are in KiB/s.
+    pub download_limit_kbps: u32,
+    pub upload_limit_kbps: u32,
+    pub stop_seed_ratio: Option<f64>,
+    pub pause_on_complete: bool,
+}
+
+impl SpeedSettings {
+    pub fn sanitized(mut self) -> Self {
+        if let Some(ratio) = self.stop_seed_ratio
+            && (!ratio.is_finite() || ratio <= 0.0)
+        {
+            self.stop_seed_ratio = None;
+        }
+        self
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BehaviorSettings {
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct WindowPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Config {
     pub download_dir: PathBuf,
     pub theme: ThemeChoice,
+    #[serde(default = "system_language")]
+    pub language: Language,
+    #[serde(default)]
+    pub speed: SpeedSettings,
+    #[serde(default)]
+    pub behavior: BehaviorSettings,
+    #[serde(default)]
+    pub window: Option<WindowPlacement>,
+    #[serde(default)]
+    pub whats_new_seen: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -26,6 +76,8 @@ pub struct TorrentRecord {
     pub had_error: bool,
     #[serde(default)]
     pub download_root: Option<PathBuf>,
+    #[serde(default)]
+    pub only_files: Option<Vec<usize>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -189,25 +241,62 @@ mod tests {
             paused: false,
             had_error: false,
             download_root: None,
+            only_files: None,
+        }
+    }
+
+    fn config(download_dir: PathBuf, theme: ThemeChoice) -> Config {
+        Config {
+            download_dir,
+            theme,
+            language: Language::Russian,
+            speed: SpeedSettings::default(),
+            behavior: BehaviorSettings::default(),
+            window: None,
+            whats_new_seen: None,
         }
     }
 
     #[test]
     fn config_roundtrip() {
         let tmp = TempDir::new("store-config");
-        let defaults = Config {
-            download_dir: tmp.join("downloads"),
-            theme: ThemeChoice::Dark,
-        };
+        let defaults = config(tmp.join("downloads"), ThemeChoice::Dark);
         let loaded = load_config(tmp.path(), defaults.clone());
         assert_eq!(loaded, defaults);
 
-        let cfg = Config {
-            download_dir: tmp.join("other"),
-            theme: ThemeChoice::Light,
-        };
+        let mut cfg = config(tmp.join("other"), ThemeChoice::Light);
+        cfg.language = Language::English;
+        cfg.speed.download_limit_kbps = 2048;
+        cfg.speed.stop_seed_ratio = Some(1.5);
+        cfg.speed.pause_on_complete = true;
+        cfg.behavior.start_minimized = true;
+        cfg.window = Some(WindowPlacement {
+            x: 10.0,
+            y: 20.0,
+            width: 1100.0,
+            height: 720.0,
+            maximized: false,
+        });
+        cfg.whats_new_seen = Some("0.1.0".to_owned());
         save_config(tmp.path(), &cfg).unwrap();
         assert_eq!(load_config(tmp.path(), defaults), cfg);
+    }
+
+    #[test]
+    fn legacy_config_gets_new_defaults() {
+        let tmp = TempDir::new("store-config-legacy");
+        write_file(
+            &tmp.join("config.json"),
+            br#"{"download_dir":"C:/Downloads/RustLoad","theme":"Dark"}"#,
+        );
+        let defaults = config(tmp.join("downloads"), ThemeChoice::Light);
+        let loaded = load_config(tmp.path(), defaults);
+        assert_eq!(loaded.download_dir, PathBuf::from("C:/Downloads/RustLoad"));
+        assert_eq!(loaded.theme, ThemeChoice::Dark);
+        assert_eq!(loaded.language, system_language());
+        assert_eq!(loaded.speed, SpeedSettings::default());
+        assert_eq!(loaded.behavior, BehaviorSettings::default());
+        assert!(loaded.window.is_none());
     }
 
     #[test]

@@ -34,11 +34,17 @@ impl TuningProfile {
         }
     }
 
-    pub fn footer_line(&self) -> String {
-        format!(
-            "Авторежим · {} потоков · до {} пиров",
-            self.runtime_workers, self.peer_limit
-        )
+    pub fn footer_line(&self, lang: crate::i18n::Language) -> String {
+        match lang {
+            crate::i18n::Language::Russian => format!(
+                "Авторежим · {} потоков · до {} пиров",
+                self.runtime_workers, self.peer_limit
+            ),
+            crate::i18n::Language::English => format!(
+                "Auto mode · {} threads · up to {} peers",
+                self.runtime_workers, self.peer_limit
+            ),
+        }
     }
 }
 
@@ -129,8 +135,12 @@ mod tests {
         assert_eq!(profile.runtime_workers, 8);
         assert_eq!(profile.peer_limit, 128);
         assert_eq!(
-            profile.footer_line(),
+            profile.footer_line(crate::i18n::Language::Russian),
             "Авторежим · 8 потоков · до 128 пиров"
+        );
+        assert_eq!(
+            profile.footer_line(crate::i18n::Language::English),
+            "Auto mode · 8 threads · up to 128 peers"
         );
     }
 }

@@ -49,6 +49,14 @@ if (Test-Path -LiteralPath $uninstallKey) {
     Remove-Item -LiteralPath $uninstallKey -Recurse -Force
 }
 
+$runKey = if ($env:RUSTLOAD_TEST_RUN_KEY) { $env:RUSTLOAD_TEST_RUN_KEY } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' }
+if (Test-Path -LiteralPath $runKey) {
+    $run = Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue
+    if ($run -and $run.GetValue('RustLoad')) {
+        Remove-ItemProperty -LiteralPath $runKey -Name 'RustLoad' -Force
+    }
+}
+
 $applicationKey = "$classesRoot\Applications\rustload.exe"
 if (Test-Path -LiteralPath $applicationKey) {
     Remove-Item -LiteralPath $applicationKey -Recurse -Force

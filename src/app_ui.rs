@@ -8,16 +8,20 @@ use egui::{
 };
 
 use crate::brand;
+use crate::changelog::ReleaseNotes;
 use crate::chrome::{self, TITLEBAR_H, TitleBarOptions};
 use crate::format::{
-    format_bytes, format_eta, format_percent, format_speed_parts, plural_loads, plural_peers,
-    sanitize_folder_name,
+    format_bytes_lang, format_eta_lang, format_percent, format_speed_parts_lang, plural_loads_lang,
+    plural_peers_lang, sanitize_folder_name,
 };
+use crate::i18n::{Language, pick};
 use crate::icons::{self, Icon};
 use crate::model::{
-    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, TorrentStatus, TorrentView,
+    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, PendingFileView, TorrentStatus,
+    TorrentView,
 };
 use crate::rail::{self, RailStyle};
+use crate::store::Config;
 use crate::theme::{self, FontWeight, Palette, ThemeMode};
 
 pub const SUPPORT_URL: &str = "https://www.donationalerts.com/r/ogzk";
@@ -48,18 +52,110 @@ pub enum UiAction {
     ChooseAddFolder,
     ConfirmAdd,
     CancelAdd,
+    TogglePendingFile {
+        torrent_index: usize,
+        file_index: usize,
+        selected: bool,
+    },
+    SetPendingAll(bool),
     CloseModal,
     DismissBanner,
     ToggleTheme,
     RetryStartup,
     ChooseFolderForFatal,
     OpenSupport,
+    OpenSettings,
+    CloseSettings,
+    SaveSettings(SettingsDraft),
+    ChooseLanguage(Language),
+    CheckUpdates,
+    StartUpdate,
+    DismissWhatsNew,
+    PauseAll,
+    ResumeAll,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateView {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        size: u64,
+    },
+    Downloading {
+        version: String,
+        received: u64,
+        total: u64,
+    },
+    Installing {
+        version: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsDraft {
+    pub language: Language,
+    pub start_with_windows: bool,
+    pub start_minimized: bool,
+    pub download_limit: String,
+    pub upload_limit: String,
+    pub stop_ratio: String,
+    pub pause_on_complete: bool,
+    pub error: Option<String>,
+}
+
+pub fn format_limit_input(kbps: u32) -> String {
+    if kbps == 0 {
+        String::new()
+    } else {
+        kbps.to_string()
+    }
+}
+
+pub fn format_ratio_input(ratio: f64) -> String {
+    let mut text = format!("{ratio:.2}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
+
+impl SettingsDraft {
+    pub fn from_config(config: &Config) -> Self {
+        Self {
+            language: config.language,
+            start_with_windows: config.behavior.start_with_windows,
+            start_minimized: config.behavior.start_minimized,
+            download_limit: format_limit_input(config.speed.download_limit_kbps),
+            upload_limit: format_limit_input(config.speed.upload_limit_kbps),
+            stop_ratio: config
+                .speed
+                .stop_seed_ratio
+                .map(format_ratio_input)
+                .unwrap_or_default(),
+            pause_on_complete: config.speed.pause_on_complete,
+            error: None,
+        }
+    }
 }
 
 pub struct UiState {
     pub snapshot: EngineSnapshot,
     pub theme: ThemeMode,
+    pub lang: Language,
     pub modal: Option<String>,
+    pub settings: Option<SettingsDraft>,
+    pub whats_new: Option<ReleaseNotes>,
+    pub language_chooser: bool,
+    pub update: UpdateView,
     pub local_banner: Option<Banner>,
     pub installed_theme: Option<ThemeMode>,
     pub speed_samples: VecDeque<u64>,
@@ -71,10 +167,16 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(snapshot: EngineSnapshot, theme: ThemeMode) -> Self {
+        let lang = snapshot.lang;
         Self {
             snapshot,
             theme,
+            lang,
             modal: None,
+            settings: None,
+            whats_new: None,
+            language_chooser: false,
+            update: UpdateView::Idle,
             local_banner: None,
             installed_theme: None,
             speed_samples: VecDeque::new(),
@@ -300,7 +402,18 @@ pub(crate) fn text_button(
     kind: ButtonKind,
     pal: &Palette,
 ) -> bool {
-    let enabled = ui.is_enabled();
+    text_button_state(ui, rect, label, kind, pal, true)
+}
+
+pub(crate) fn text_button_state(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    kind: ButtonKind,
+    pal: &Palette,
+    allowed: bool,
+) -> bool {
+    let enabled = ui.is_enabled() && allowed;
     let id = text_button_id(ui, label, rect);
     let sense = if enabled {
         Sense::click()
@@ -310,46 +423,65 @@ pub(crate) fn text_button(
     let mut response = ui.interact(rect, id, sense);
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
-    let hover_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let hover_t = if enabled {
+        ui.ctx()
+            .animate_bool_with_time(id.with("hover"), hovered, 0.12)
+    } else {
+        0.0
+    };
     let press_t = if pressed { 0.06 } else { 0.0 };
 
     let radius = CornerRadius::same(10);
-    let (fill, text_color, border) = match kind {
-        ButtonKind::Primary => (
-            blend(pal.primary_bg, pal.primary_fg, 0.08 * hover_t + press_t),
-            pal.primary_fg,
-            Stroke::NONE,
-        ),
-        ButtonKind::Secondary => (
-            blend(
-                pal.surface,
-                pal.surface_hover,
-                hover_t.max(if pressed { 1.0 } else { 0.0 }),
+    let (fill, text_color, border) = if !enabled {
+        match kind {
+            ButtonKind::Primary => (
+                blend(pal.surface, pal.surface_hover, 0.7),
+                pal.text_muted,
+                Stroke::new(1.0, pal.border),
             ),
-            pal.text,
-            Stroke::new(1.0, pal.border),
-        ),
-        ButtonKind::Quiet => (
-            Color32::from_rgba_unmultiplied(
-                pal.surface_hover.r(),
-                pal.surface_hover.g(),
-                pal.surface_hover.b(),
-                (255.0 * hover_t.max(if pressed { 0.7 } else { 0.0 })) as u8,
-            ),
-            pal.text_secondary,
-            Stroke::NONE,
-        ),
-        ButtonKind::Danger => (
-            blend(
+            ButtonKind::Danger => (
                 pal.surface,
+                blend(pal.danger, pal.text_muted, 0.65),
+                Stroke::new(1.0, pal.border),
+            ),
+            _ => (pal.surface, pal.text_muted, Stroke::new(1.0, pal.border)),
+        }
+    } else {
+        match kind {
+            ButtonKind::Primary => (
+                blend(pal.primary_bg, pal.primary_fg, 0.08 * hover_t + press_t),
+                pal.primary_fg,
+                Stroke::NONE,
+            ),
+            ButtonKind::Secondary => (
+                blend(
+                    pal.surface,
+                    pal.surface_hover,
+                    hover_t.max(if pressed { 1.0 } else { 0.0 }),
+                ),
+                pal.text,
+                Stroke::new(1.0, pal.border),
+            ),
+            ButtonKind::Quiet => (
+                Color32::from_rgba_unmultiplied(
+                    pal.surface_hover.r(),
+                    pal.surface_hover.g(),
+                    pal.surface_hover.b(),
+                    (255.0 * hover_t.max(if pressed { 0.7 } else { 0.0 })) as u8,
+                ),
+                pal.text_secondary,
+                Stroke::NONE,
+            ),
+            ButtonKind::Danger => (
+                blend(
+                    pal.surface,
+                    pal.danger,
+                    0.10 * hover_t.max(if pressed { 1.0 } else { 0.0 }),
+                ),
                 pal.danger,
-                0.10 * hover_t.max(if pressed { 1.0 } else { 0.0 }),
+                Stroke::new(1.0, blend(pal.border, pal.danger, 0.45)),
             ),
-            pal.danger,
-            Stroke::new(1.0, blend(pal.border, pal.danger, 0.45)),
-        ),
+        }
     };
     ui.painter()
         .rect(rect, radius, fill, border, StrokeKind::Inside);
@@ -378,6 +510,8 @@ pub(crate) fn text_button(
     }
     if enabled {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
+    } else if allowed && ui.is_enabled() {
+        response = response.on_hover_cursor(CursorIcon::NotAllowed);
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     activated
@@ -453,9 +587,19 @@ pub(crate) fn icon_button(
     activated
 }
 
-fn folder_button(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Palette) -> bool {
+fn folder_button(
+    ui: &mut Ui,
+    rect: Rect,
+    short: &str,
+    full_path: &str,
+    pal: &Palette,
+    lang: Language,
+) -> bool {
     let enabled = ui.is_enabled();
-    let label = format!("Сохранять в: {short}");
+    let label = match lang {
+        Language::Russian => format!("Сохранять в: {short}"),
+        Language::English => format!("Save to: {short}"),
+    };
     let id = ui
         .scope_id()
         .with(("folder-btn", rect.left().to_bits(), rect.top().to_bits()));
@@ -519,15 +663,18 @@ fn folder_button(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Pa
     }
     let accessible_label = label.clone();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible_label.clone()));
-    response.on_hover_text(format!("{full_path}\nИзменить папку загрузки"));
+    response.on_hover_text(format!(
+        "{full_path}\n{}",
+        pick(lang, "Изменить папку загрузки", "Change download folder")
+    ));
     activated
 }
 
-fn support_button_width(ui: &Ui) -> f32 {
+fn support_button_width(ui: &Ui, lang: Language) -> f32 {
     let text_w = ui
         .painter()
         .layout_no_wrap(
-            "Поддержать автора".to_owned(),
+            pick(lang, "Поддержать автора", "Support the author").to_owned(),
             theme::font(FontWeight::Regular, 13.0),
             Color32::WHITE,
         )
@@ -536,9 +683,9 @@ fn support_button_width(ui: &Ui) -> f32 {
     (text_w + 30.0 + 12.0).ceil()
 }
 
-fn support_button(ui: &mut Ui, rect: Rect, pal: &Palette) -> bool {
+fn support_button(ui: &mut Ui, rect: Rect, pal: &Palette, lang: Language) -> bool {
     let enabled = ui.is_enabled();
-    let label = "Поддержать автора";
+    let label = pick(lang, "Поддержать автора", "Support the author");
     let id = ui
         .scope_id()
         .with(("support-btn", rect.left().to_bits(), rect.top().to_bits()));
@@ -600,8 +747,197 @@ fn support_button(ui: &mut Ui, rect: Rect, pal: &Palette) -> bool {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
-    response.on_hover_text("Открыть страницу поддержки автора");
+    response.on_hover_text(pick(
+        lang,
+        "Открыть страницу поддержки автора",
+        "Open the author support page",
+    ));
     activated
+}
+
+fn update_button_width(ui: &Ui, label: &str) -> f32 {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            theme::font(FontWeight::Medium, 14.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    (text_w + 16.0 + 14.0 + 8.0 + 14.0).ceil()
+}
+
+/// Toolbar update button. On hover the icon slides down and the surface picks
+/// up the accent tint, so the action invites a click without any looping motion.
+fn update_button(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    actionable: bool,
+    tooltip: &str,
+    pal: &Palette,
+) -> bool {
+    let enabled = ui.is_enabled() && actionable;
+    let id = ui
+        .scope_id()
+        .with(("update-btn", rect.left().to_bits(), rect.top().to_bits()));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let mut response = ui.interact(rect, id, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = if enabled {
+        ui.ctx()
+            .animate_bool_with_time(id.with("hover"), hovered, 0.18)
+    } else {
+        0.0
+    };
+    let active = if pressed { 0.6 } else { 0.0 };
+    let fill = if enabled {
+        blend(pal.surface, pal.accent, 0.16 * hover_t.max(active))
+    } else {
+        blend(pal.surface, pal.surface_hover, 0.7)
+    };
+    let border = if enabled {
+        blend(pal.border, pal.accent, 0.45 + 0.55 * hover_t)
+    } else {
+        pal.border
+    };
+    let text_color = if enabled { pal.text } else { pal.text_muted };
+    let icon_color = if enabled {
+        blend(pal.accent, pal.accent, 0.0)
+    } else {
+        pal.text_muted
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(11),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+    let icon_center = pos2(rect.left() + 22.0, rect.center().y + 2.0 * hover_t);
+    icons::paint(
+        ui.painter(),
+        Icon::Download,
+        Rect::from_center_size(icon_center, vec2(14.0, 14.0)),
+        icon_color,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 38.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font(FontWeight::Medium, 14.0),
+        text_color,
+    );
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if !tooltip.is_empty() {
+        let _ = response.on_hover_text(tooltip);
+    }
+    activated
+}
+
+fn compact_button_id(ui: &Ui, rect: Rect, label: &str) -> Id {
+    ui.scope_id().with((
+        "compact-btn",
+        label,
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+    ))
+}
+
+fn compact_button(ui: &mut Ui, rect: Rect, label: &str, pal: &Palette) -> bool {
+    let enabled = ui.is_enabled();
+    let id = compact_button_id(ui, rect, label);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let mut response = ui.interact(rect, id, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let fill = blend(
+        pal.surface,
+        pal.surface_hover,
+        hover_t.max(if pressed { 1.0 } else { 0.0 }),
+    );
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font(FontWeight::Medium, 13.0),
+        if hovered {
+            pal.text
+        } else {
+            pal.text_secondary
+        },
+    );
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    activated
+}
+
+fn compact_button_width(ui: &Ui, label: &str) -> f32 {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            theme::font(FontWeight::Medium, 13.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    (text_w + 24.0).max(48.0).ceil()
 }
 
 pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
@@ -616,15 +952,10 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     ui.painter().rect_filled(area, 0.0, pal.bg);
     chrome::handle_resize_edges(&ctx, area, true);
 
-    if let Some(pending) = state.snapshot.pending_add.clone() {
-        let mut ignored = Vec::new();
-        ui.add_enabled_ui(false, |ui| {
-            draw_shell(ui, state, &pal, area, &mut ignored);
-        });
-        draw_add_modal(&ctx, &pal, area, &pending, &mut actions);
-        return actions;
+    let pending = state.snapshot.pending_add.clone();
+    if pending.is_some() {
+        state.settings = None;
     }
-
     if let Some(hash) = state.modal.clone()
         && !state.snapshot.torrents.iter().any(|t| t.info_hash == hash)
     {
@@ -638,15 +969,34 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
             .find(|t| &t.info_hash == hash)
             .cloned()
     });
+    let blocking = state.language_chooser
+        || pending.is_some()
+        || state.settings.is_some()
+        || state.whats_new.is_some()
+        || modal_row.is_some();
 
-    if let Some(row) = modal_row {
+    if blocking {
         let mut ignored = Vec::new();
         ui.add_enabled_ui(false, |ui| {
             draw_shell(ui, state, &pal, area, &mut ignored);
         });
-        draw_modal(&ctx, state, &pal, area, &row, &mut actions);
     } else {
         draw_shell(ui, state, &pal, area, &mut actions);
+    }
+
+    if state.language_chooser {
+        draw_language_chooser(&ctx, &pal, area, &mut actions);
+    } else if let Some(pending) = pending {
+        draw_add_modal(&ctx, state.lang, &pal, area, &pending, &mut actions);
+    } else if let Some(settings) = state.settings.as_mut() {
+        let lang = state.lang;
+        let update = state.update.clone();
+        draw_settings_modal(&ctx, lang, settings, &update, &pal, area, &mut actions);
+    } else if let Some(notes) = state.whats_new.clone() {
+        draw_whats_new_modal(&ctx, state.lang, &pal, area, &notes, &mut actions);
+    } else if let Some(row) = modal_row {
+        draw_modal(&ctx, state, &pal, area, &row, &mut actions);
+    } else {
         let ready = state.snapshot.load == LoadState::Ready && state.snapshot.fatal.is_none();
         if ready {
             let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -682,6 +1032,7 @@ fn draw_shell(
     let pad = if area.width() < 840.0 { 24.0 } else { 32.0 };
     let left = area.left() + pad;
     let right = area.right() - pad;
+    let lang = state.lang;
 
     chrome::draw_title_bar(
         ui,
@@ -692,6 +1043,7 @@ fn draw_shell(
             window_controls: true,
             theme_toggle: None,
             mode: state.theme,
+            lang,
         },
     );
 
@@ -703,20 +1055,81 @@ fn draw_shell(
         ThemeMode::Dark => Icon::Moon,
         ThemeMode::Light => Icon::Sun,
     };
+    let settings_label = pick(lang, "Настройки", "Settings");
+    let theme_label = pick(lang, "Сменить тему", "Change theme");
 
     if normal {
-        let open_label = "Открыть .torrent";
+        let open_label = pick(lang, "Открыть .torrent", "Open .torrent");
         let open_w = button_width(ui, open_label, ButtonKind::Primary);
         let open_rect = Rect::from_min_size(
             pos2(right - open_w, header_center_y - 22.0),
             vec2(open_w, 44.0),
         );
-        let theme_right = open_rect.left() - 10.0;
-        let theme_rect = Rect::from_min_size(
-            pos2(theme_right - 40.0, header_center_y - 20.0),
+        let mut cursor = open_rect.left() - 10.0;
+
+        let update_spec: Option<(String, bool, String)> = match &state.update {
+            UpdateView::Available { version, .. } => Some((
+                pick(lang, "Обновить", "Update").to_owned(),
+                true,
+                match lang {
+                    Language::Russian => format!("Доступна версия {version}"),
+                    Language::English => format!("Version {version} is available"),
+                },
+            )),
+            UpdateView::Downloading {
+                version,
+                received,
+                total,
+            } => {
+                let label = if *total > 0 {
+                    let pct = ((*received as u128 * 100) / *total as u128).min(100);
+                    match lang {
+                        Language::Russian => format!("Загрузка {pct}%"),
+                        Language::English => format!("Downloading {pct}%"),
+                    }
+                } else {
+                    pick(lang, "Загрузка…", "Downloading…").to_owned()
+                };
+                let tip = match lang {
+                    Language::Russian => format!("Скачиваем версию {version}"),
+                    Language::English => format!("Downloading version {version}"),
+                };
+                Some((label, false, tip))
+            }
+            UpdateView::Installing { version } => {
+                let tip = match lang {
+                    Language::Russian => format!("Перезапуск в версию {version}"),
+                    Language::English => format!("Restarting into version {version}"),
+                };
+                Some((
+                    pick(lang, "Перезапуск…", "Restarting…").to_owned(),
+                    false,
+                    tip,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((label, actionable, tooltip)) = update_spec {
+            let w = update_button_width(ui, &label);
+            let rect = Rect::from_min_size(pos2(cursor - w, header_center_y - 22.0), vec2(w, 44.0));
+            if update_button(ui, rect, &label, actionable, &tooltip, pal) {
+                actions.push(UiAction::StartUpdate);
+            }
+            cursor = rect.left() - 10.0;
+        }
+
+        let settings_rect = Rect::from_min_size(
+            pos2(cursor - 40.0, header_center_y - 20.0),
             vec2(40.0, 40.0),
         );
-        let folder_right = theme_rect.left() - 10.0;
+        cursor = settings_rect.left() - 10.0;
+        let theme_rect = Rect::from_min_size(
+            pos2(cursor - 40.0, header_center_y - 20.0),
+            vec2(40.0, 40.0),
+        );
+        cursor = theme_rect.left() - 10.0;
+
+        let folder_right = cursor;
         let avail = folder_right - left;
         let folder_w = avail.min(340.0);
         if folder_w >= 140.0 {
@@ -726,7 +1139,7 @@ fn draw_shell(
             );
             let full = state.snapshot.download_dir.display().to_string();
             let short = short_path(&state.snapshot.download_dir);
-            if folder_button(ui, folder_rect, &short, &full, pal) {
+            if folder_button(ui, folder_rect, &short, &full, pal, lang) {
                 actions.push(UiAction::ChooseFolder);
             }
         }
@@ -734,27 +1147,51 @@ fn draw_shell(
             ui,
             theme_rect,
             theme_icon,
-            "Сменить тему",
+            theme_label,
             pal.text_secondary,
             pal,
         ) {
             actions.push(UiAction::ToggleTheme);
+        }
+        if icon_button(
+            ui,
+            settings_rect,
+            Icon::Settings,
+            settings_label,
+            pal.text_secondary,
+            pal,
+        ) {
+            actions.push(UiAction::OpenSettings);
         }
         if text_button(ui, open_rect, open_label, ButtonKind::Primary, pal) {
             actions.push(UiAction::OpenFileDialog);
         }
     } else {
-        let theme_rect =
+        let settings_rect =
             Rect::from_min_size(pos2(right - 40.0, header_center_y - 20.0), vec2(40.0, 40.0));
+        let theme_rect = Rect::from_min_size(
+            pos2(settings_rect.left() - 10.0 - 40.0, header_center_y - 20.0),
+            vec2(40.0, 40.0),
+        );
         if icon_button(
             ui,
             theme_rect,
             theme_icon,
-            "Сменить тему",
+            theme_label,
             pal.text_secondary,
             pal,
         ) {
             actions.push(UiAction::ToggleTheme);
+        }
+        if icon_button(
+            ui,
+            settings_rect,
+            Icon::Settings,
+            settings_label,
+            pal.text_secondary,
+            pal,
+        ) {
+            actions.push(UiAction::OpenSettings);
         }
     }
 
@@ -813,7 +1250,7 @@ fn draw_shell(
             ui,
             close_rect,
             Icon::Close,
-            "Закрыть сообщение",
+            pick(lang, "Закрыть сообщение", "Dismiss message"),
             pal.text_secondary,
             pal,
         ) {
@@ -830,12 +1267,12 @@ fn draw_shell(
         [pos2(left, footer_top), pos2(right, footer_top)],
         Stroke::new(1.0, pal.border),
     );
-    let support_w = support_button_width(ui);
+    let support_w = support_button_width(ui, lang);
     let support_rect = Rect::from_min_size(
         pos2(right - support_w, footer_top + (FOOTER_H - 32.0) / 2.0),
         vec2(support_w, 32.0),
     );
-    if support_button(ui, support_rect, pal) {
+    if support_button(ui, support_rect, pal, lang) {
         actions.push(UiAction::OpenSupport);
     }
     let tuning_rect = Rect::from_min_max(
@@ -854,12 +1291,12 @@ fn draw_shell(
     );
 
     if let Some(fatal) = state.snapshot.fatal.clone() {
-        draw_fatal(ui, content_rect, &fatal, pal, actions);
+        draw_fatal(ui, content_rect, lang, &fatal, pal, actions);
     } else if state.snapshot.load == LoadState::Restoring {
         text_node(
             ui,
             content_rect,
-            "Восстанавливаем загрузки",
+            pick(lang, "Восстанавливаем загрузки", "Restoring downloads"),
             theme::font(FontWeight::Regular, 16.0),
             pal.text_secondary,
             Align2::CENTER_CENTER,
@@ -867,7 +1304,7 @@ fn draw_shell(
             None,
         );
     } else if state.snapshot.torrents.is_empty() {
-        draw_empty(ui, content_rect, pal, actions);
+        draw_empty(ui, content_rect, pal, lang, actions);
     } else {
         draw_list(
             ui,
@@ -877,6 +1314,7 @@ fn draw_shell(
             !state.background,
             highlight.as_deref(),
             pal,
+            lang,
             actions,
             &mut state.modal,
         );
@@ -886,6 +1324,7 @@ fn draw_shell(
 fn draw_fatal(
     ui: &mut Ui,
     content: Rect,
+    lang: Language,
     fatal: &FatalError,
     pal: &Palette,
     actions: &mut Vec<UiAction>,
@@ -895,9 +1334,11 @@ fn draw_fatal(
     let msg_font = theme::font(FontWeight::Regular, 14.0);
     let msg_h = wrapped_height(ui, &fatal.message, msg_font.clone(), max_w);
     let btn_h = 44.0;
-    let retry_w = button_width(ui, "Повторить", ButtonKind::Primary);
+    let retry_label = pick(lang, "Повторить", "Retry");
+    let change_label = pick(lang, "Изменить папку", "Change folder");
+    let retry_w = button_width(ui, retry_label, ButtonKind::Primary);
     let change_w = if fatal.can_change_folder {
-        button_width(ui, "Изменить папку", ButtonKind::Secondary)
+        button_width(ui, change_label, ButtonKind::Secondary)
     } else {
         0.0
     };
@@ -943,24 +1384,24 @@ fn draw_fatal(
     let start_x = cx - total_btn_w / 2.0;
     if fatal.can_change_folder {
         let change_rect = Rect::from_min_size(pos2(start_x, btn_y), vec2(change_w, btn_h));
-        if text_button(
-            ui,
-            change_rect,
-            "Изменить папку",
-            ButtonKind::Secondary,
-            pal,
-        ) {
+        if text_button(ui, change_rect, change_label, ButtonKind::Secondary, pal) {
             actions.push(UiAction::ChooseFolderForFatal);
         }
     }
     let retry_rect =
         Rect::from_min_size(pos2(start_x + change_w + gap, btn_y), vec2(retry_w, btn_h));
-    if text_button(ui, retry_rect, "Повторить", ButtonKind::Primary, pal) {
+    if text_button(ui, retry_rect, retry_label, ButtonKind::Primary, pal) {
         actions.push(UiAction::RetryStartup);
     }
 }
 
-fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAction>) {
+fn draw_empty(
+    ui: &mut Ui,
+    content: Rect,
+    pal: &Palette,
+    lang: Language,
+    actions: &mut Vec<UiAction>,
+) {
     let total_h = 56.0 + 20.0 + 34.0 + 10.0 + 22.0 + 24.0 + 44.0 + 28.0 + 4.0;
     let top = content.center().y - total_h / 2.0;
     let cx = content.center().x;
@@ -974,7 +1415,7 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     text_node(
         ui,
         title_rect,
-        "Перетащите .torrent сюда",
+        pick(lang, "Перетащите .torrent сюда", "Drop a .torrent here"),
         theme::font(FontWeight::SemiBold, 26.0),
         pal.text,
         Align2::CENTER_CENTER,
@@ -986,17 +1427,22 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     text_node(
         ui,
         sub_rect,
-        "Спросим, куда сохранить файлы, и начнём загрузку",
+        pick(
+            lang,
+            "Спросим, куда сохранить файлы, и начнём загрузку",
+            "We will ask where to save the files, then start the download",
+        ),
         theme::font(FontWeight::Regular, 14.0),
         pal.text_secondary,
         Align2::CENTER_CENTER,
         Some(content.width()),
         None,
     );
-    let btn_w = button_width(ui, "Выбрать файл", ButtonKind::Primary);
+    let open_label = pick(lang, "Выбрать файл", "Choose file");
+    let btn_w = button_width(ui, open_label, ButtonKind::Primary);
     let btn_top = sub_top + 22.0 + 24.0;
     let btn_rect = Rect::from_min_size(pos2(cx - btn_w / 2.0, btn_top), vec2(btn_w, 44.0));
-    if text_button(ui, btn_rect, "Выбрать файл", ButtonKind::Primary, pal) {
+    if text_button(ui, btn_rect, open_label, ButtonKind::Primary, pal) {
         actions.push(UiAction::OpenFileDialog);
     }
 
@@ -1156,13 +1602,16 @@ fn draw_sparkline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_speed_console(
     ui: &mut Ui,
     rect: Rect,
     snapshot: &EngineSnapshot,
     history: &VecDeque<u64>,
     smooth_chart: bool,
+    lang: Language,
     pal: &Palette,
+    actions: &mut Vec<UiAction>,
 ) {
     ui.painter().rect(
         rect,
@@ -1176,7 +1625,13 @@ fn draw_speed_console(
         pos2(rect.right() - 24.0, rect.bottom()),
     );
     let count = snapshot.torrents.len();
-    let count_text = format!("{count} {}", plural_loads(count));
+    let count_text = format!("{count} {}", plural_loads_lang(count, lang));
+    let count_font = theme::font(FontWeight::Mono, 13.0);
+    let count_w = ui
+        .painter()
+        .layout_no_wrap(count_text.clone(), count_font.clone(), pal.text_muted)
+        .size()
+        .x;
     let top_text = Rect::from_min_max(
         pos2(inner.left(), rect.top() + 14.0),
         pos2(inner.left() + 200.0, rect.top() + 36.0),
@@ -1185,15 +1640,46 @@ fn draw_speed_console(
         ui,
         top_text,
         &count_text,
-        theme::font(FontWeight::Mono, 13.0),
+        count_font,
         pal.text_muted,
         Align2::LEFT_CENTER,
         Some(top_text.width()),
         None,
     );
+
+    let any_active = snapshot.torrents.iter().any(|view| view.status.is_active());
+    let any_paused = snapshot
+        .torrents
+        .iter()
+        .any(|view| view.status == TorrentStatus::Paused);
+    if count > 1
+        && (any_active || any_paused)
+        && let Some(label) = if any_active {
+            Some(pick(lang, "Пауза всех", "Pause all"))
+        } else {
+            Some(pick(lang, "Продолжить всех", "Resume all"))
+        }
+    {
+        let width = compact_button_width(ui, label);
+        let btn_rect = Rect::from_min_size(
+            pos2(inner.left() + count_w + 16.0, rect.top() + 11.0),
+            vec2(width, 28.0),
+        );
+        if compact_button(ui, btn_rect, label, pal) {
+            actions.push(if any_active {
+                UiAction::PauseAll
+            } else {
+                UiAction::ResumeAll
+            });
+        }
+    }
+
     let total_speed = snapshot.total_speed_bps();
-    let (number, unit) = format_speed_parts(total_speed);
-    let total_text = format!("всего {} {}", number, unit);
+    let (number, unit) = format_speed_parts_lang(total_speed, lang);
+    let total_text = match lang {
+        Language::Russian => format!("всего {number} {unit}"),
+        Language::English => format!("total {number} {unit}"),
+    };
     let right_top = Rect::from_min_max(
         pos2(inner.center().x, rect.top() + 14.0),
         pos2(inner.right(), rect.top() + 36.0),
@@ -1281,6 +1767,7 @@ fn draw_list(
     smooth_chart: bool,
     highlight: Option<&str>,
     pal: &Palette,
+    lang: Language,
     actions: &mut Vec<UiAction>,
     modal: &mut Option<String>,
 ) {
@@ -1289,7 +1776,16 @@ fn draw_list(
         pos2(content.left(), content.top()),
         pos2(content.right(), content.top() + console_h),
     );
-    draw_speed_console(ui, console_rect, snapshot, history, smooth_chart, pal);
+    draw_speed_console(
+        ui,
+        console_rect,
+        snapshot,
+        history,
+        smooth_chart,
+        lang,
+        pal,
+        actions,
+    );
 
     let scroll_rect = Rect::from_min_max(
         pos2(content.left(), console_rect.bottom() + 12.0),
@@ -1305,7 +1801,7 @@ fn draw_list(
                 for view in &snapshot.torrents {
                     let (row_rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
                     let is_highlight = highlight == Some(view.info_hash.as_str());
-                    draw_row(ui, row_rect, view, is_highlight, pal, actions, modal);
+                    draw_row(ui, row_rect, view, is_highlight, pal, lang, actions, modal);
                 }
                 ui.add_space(4.0);
             });
@@ -1321,52 +1817,57 @@ enum RowAction {
     Remove(String),
 }
 
-fn row_meta(view: &TorrentView, pal: &Palette) -> (String, Color32) {
+fn of_total(progress: u64, total: u64, lang: Language) -> String {
+    let done = format_bytes_lang(progress, lang);
+    let total = format_bytes_lang(total, lang);
+    match lang {
+        Language::Russian => format!("{done} из {total}"),
+        Language::English => format!("{done} of {total}"),
+    }
+}
+
+fn row_meta(view: &TorrentView, pal: &Palette, lang: Language) -> (String, Color32) {
     match &view.status {
         TorrentStatus::Error(message) => (message.clone(), pal.danger),
         TorrentStatus::Connecting => {
             if view.total_bytes > 0 {
-                (format_bytes(view.total_bytes), pal.text_muted)
+                (format_bytes_lang(view.total_bytes, lang), pal.text_muted)
             } else {
                 (String::new(), pal.text_muted)
             }
         }
         TorrentStatus::SearchingPeers => {
-            let base = format!(
-                "{} из {}",
-                format_bytes(view.progress_bytes),
-                format_bytes(view.total_bytes)
-            );
+            let base = of_total(view.progress_bytes, view.total_bytes, lang);
             let peers = if view.peers == 0 {
-                "пиров пока нет".to_owned()
+                pick(lang, "пиров пока нет", "no peers yet").to_owned()
             } else {
-                format!("{} {}", view.peers, plural_peers(view.peers))
+                format!("{} {}", view.peers, plural_peers_lang(view.peers, lang))
             };
             (format!("{base} · {peers}"), pal.text_muted)
         }
         TorrentStatus::Downloading => {
-            let mut meta = format!(
-                "{} из {}",
-                format_bytes(view.progress_bytes),
-                format_bytes(view.total_bytes)
-            );
+            let mut meta = of_total(view.progress_bytes, view.total_bytes, lang);
             if view.peers > 0 {
-                meta.push_str(&format!(" · {} {}", view.peers, plural_peers(view.peers)));
+                meta.push_str(&format!(
+                    " · {} {}",
+                    view.peers,
+                    plural_peers_lang(view.peers, lang)
+                ));
             }
             if let Some(eta) = view.eta_secs {
-                meta.push_str(&format!(" · осталось {}", format_eta(eta)));
+                meta.push_str(&format!(
+                    " · {} {}",
+                    pick(lang, "осталось", "left"),
+                    format_eta_lang(eta, lang)
+                ));
             }
             (meta, pal.text_muted)
         }
         TorrentStatus::Paused => (
-            format!(
-                "{} из {}",
-                format_bytes(view.progress_bytes),
-                format_bytes(view.total_bytes)
-            ),
+            of_total(view.progress_bytes, view.total_bytes, lang),
             pal.text_muted,
         ),
-        TorrentStatus::Completed => (format_bytes(view.total_bytes), pal.text_muted),
+        TorrentStatus::Completed => (format_bytes_lang(view.total_bytes, lang), pal.text_muted),
     }
 }
 
@@ -1389,12 +1890,14 @@ fn row_status_visual(view: &TorrentView, pal: &Palette) -> (Icon, Color32, Color
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_row(
     ui: &mut Ui,
     row_rect: Rect,
     view: &TorrentView,
     highlight: bool,
     pal: &Palette,
+    lang: Language,
     actions: &mut Vec<UiAction>,
     modal: &mut Option<String>,
 ) {
@@ -1464,7 +1967,7 @@ fn draw_row(
 
     match &view.status {
         TorrentStatus::Downloading => {
-            let (number, unit) = format_speed_parts(view.speed_bps);
+            let (number, unit) = format_speed_parts_lang(view.speed_bps, lang);
             let unit_font = theme::font(FontWeight::Mono, 13.0);
             let unit_w = ui
                 .painter()
@@ -1497,10 +2000,11 @@ fn draw_row(
             );
         }
         TorrentStatus::Completed => {
+            let label = pick(lang, "Готово", "Completed");
             let font = theme::font(FontWeight::Medium, 18.0);
             let text_w = ui
                 .painter()
-                .layout_no_wrap("Готово".to_owned(), font.clone(), pal.success)
+                .layout_no_wrap(label.to_owned(), font.clone(), pal.success)
                 .size()
                 .x;
             let text_rect = Rect::from_min_max(
@@ -1515,7 +2019,7 @@ fn draw_row(
             text_node(
                 ui,
                 text_rect,
-                "Готово",
+                label,
                 font,
                 pal.success,
                 Align2::RIGHT_CENTER,
@@ -1526,7 +2030,7 @@ fn draw_row(
         TorrentStatus::Paused => text_node(
             ui,
             right_rect,
-            "Пауза",
+            pick(lang, "Пауза", "Paused"),
             theme::font(FontWeight::Medium, 18.0),
             pal.text_secondary,
             Align2::RIGHT_CENTER,
@@ -1536,7 +2040,7 @@ fn draw_row(
         TorrentStatus::Error(_) => text_node(
             ui,
             right_rect,
-            "Ошибка",
+            pick(lang, "Ошибка", "Error"),
             theme::font(FontWeight::Medium, 18.0),
             pal.danger,
             Align2::RIGHT_CENTER,
@@ -1546,7 +2050,7 @@ fn draw_row(
         TorrentStatus::Connecting => text_node(
             ui,
             right_rect,
-            "Подключаемся",
+            pick(lang, "Подключаемся", "Connecting"),
             theme::font(FontWeight::Medium, 16.0),
             pal.text_secondary,
             Align2::RIGHT_CENTER,
@@ -1556,7 +2060,7 @@ fn draw_row(
         TorrentStatus::SearchingPeers => text_node(
             ui,
             right_rect,
-            "Ищем пиров",
+            pick(lang, "Ищем пиров", "Finding peers"),
             theme::font(FontWeight::Medium, 16.0),
             pal.text_secondary,
             Align2::RIGHT_CENTER,
@@ -1566,66 +2070,55 @@ fn draw_row(
     }
 
     let hash = view.info_hash.clone();
+    let label_pause = pick(lang, "Пауза", "Pause");
+    let label_resume = pick(lang, "Продолжить", "Resume");
+    let label_retry = pick(lang, "Повторить", "Retry");
+    let label_folder = pick(lang, "Открыть папку", "Open folder");
+    let label_remove = pick(lang, "Убрать загрузку", "Remove download");
     let mut buttons: Vec<(Icon, &'static str, RowAction)> = Vec::new();
     match &view.status {
         TorrentStatus::Downloading | TorrentStatus::SearchingPeers | TorrentStatus::Connecting => {
-            buttons.push((Icon::Pause, "Пауза", RowAction::Pause(hash.clone())));
+            buttons.push((Icon::Pause, label_pause, RowAction::Pause(hash.clone())));
             if view.folder_exists {
                 buttons.push((
                     Icon::Folder,
-                    "Открыть папку",
+                    label_folder,
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((
-                Icon::Close,
-                "Убрать загрузку",
-                RowAction::Remove(hash.clone()),
-            ));
+            buttons.push((Icon::Close, label_remove, RowAction::Remove(hash.clone())));
         }
         TorrentStatus::Paused => {
-            buttons.push((Icon::Play, "Продолжить", RowAction::Resume(hash.clone())));
+            buttons.push((Icon::Play, label_resume, RowAction::Resume(hash.clone())));
             if view.folder_exists {
                 buttons.push((
                     Icon::Folder,
-                    "Открыть папку",
+                    label_folder,
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((
-                Icon::Close,
-                "Убрать загрузку",
-                RowAction::Remove(hash.clone()),
-            ));
+            buttons.push((Icon::Close, label_remove, RowAction::Remove(hash.clone())));
         }
         TorrentStatus::Completed => {
             if view.folder_exists {
                 buttons.push((
                     Icon::Folder,
-                    "Открыть папку",
+                    label_folder,
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((
-                Icon::Close,
-                "Убрать загрузку",
-                RowAction::Remove(hash.clone()),
-            ));
+            buttons.push((Icon::Close, label_remove, RowAction::Remove(hash.clone())));
         }
         TorrentStatus::Error(_) => {
-            buttons.push((Icon::Retry, "Повторить", RowAction::Retry(hash.clone())));
+            buttons.push((Icon::Retry, label_retry, RowAction::Retry(hash.clone())));
             if view.folder_exists {
                 buttons.push((
                     Icon::Folder,
-                    "Открыть папку",
+                    label_folder,
                     RowAction::OpenFolder(view.output_folder.clone()),
                 ));
             }
-            buttons.push((
-                Icon::Close,
-                "Убрать загрузку",
-                RowAction::Remove(hash.clone()),
-            ));
+            buttons.push((Icon::Close, label_remove, RowAction::Remove(hash.clone())));
         }
     }
 
@@ -1674,7 +2167,7 @@ fn draw_row(
         pos2(name_left, second_rect.top()),
         pos2(meta_right, second_rect.bottom()),
     );
-    let (meta, meta_color) = row_meta(view, pal);
+    let (meta, meta_color) = row_meta(view, pal, lang);
     if !meta.is_empty() && meta_rect.width() > 0.0 {
         text_node(
             ui,
@@ -1717,9 +2210,20 @@ fn destination_field_id(ui: &Ui, rect: Rect) -> Id {
     ))
 }
 
-fn destination_field(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Palette) -> bool {
+fn destination_field(
+    ui: &mut Ui,
+    rect: Rect,
+    short: &str,
+    full_path: &str,
+    pal: &Palette,
+    lang: Language,
+) -> bool {
     let enabled = ui.is_enabled();
-    let label = "Изменить папку назначения";
+    let label = pick(
+        lang,
+        "Изменить папку назначения",
+        "Change destination folder",
+    );
     let id = destination_field_id(ui, rect);
     let sense = if enabled {
         Sense::click()
@@ -1758,7 +2262,7 @@ fn destination_field(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal:
     icons::paint(ui.painter(), Icon::Folder, icon_rect, pal.text_secondary);
 
     let action_font = theme::font(FontWeight::Regular, 13.0);
-    let action = "Изменить";
+    let action = pick(lang, "Изменить", "Change");
     let action_w = ui
         .painter()
         .layout_no_wrap(action.to_owned(), action_font.clone(), pal.text_secondary)
@@ -1805,7 +2309,10 @@ fn destination_field(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal:
         response = response.on_hover_cursor(CursorIcon::PointingHand);
     }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
-    response.on_hover_text(format!("{full_path}\nВыбрать другую папку"));
+    response.on_hover_text(format!(
+        "{full_path}\n{}",
+        pick(lang, "Выбрать другую папку", "Choose another folder")
+    ));
     activated
 }
 
@@ -1813,22 +2320,143 @@ enum AddModalResult {
     Cancel,
     ChooseFolder,
     Confirm,
+    ToggleFile {
+        torrent_index: usize,
+        file_index: usize,
+        selected: bool,
+    },
+    SetAll(bool),
 }
 
+fn pending_file_row(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    file: &PendingFileView,
+    pal: &Palette,
+    lang: Language,
+) -> bool {
+    let enabled = ui.is_enabled();
+    let mut response = ui.interact(rect, id, Sense::click());
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    if hovered || pressed {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(8),
+            if pressed {
+                pal.rail_track
+            } else {
+                pal.surface_hover
+            },
+        );
+    }
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(8),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+    let box_rect =
+        Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(18.0, 18.0));
+    if file.selected {
+        ui.painter()
+            .rect_filled(box_rect, CornerRadius::same(5), pal.accent);
+        icons::paint(
+            ui.painter(),
+            Icon::Check,
+            Rect::from_center_size(box_rect.center(), vec2(12.0, 12.0)),
+            pal.bg,
+        );
+    } else {
+        ui.painter().rect(
+            box_rect,
+            CornerRadius::same(5),
+            Color32::TRANSPARENT,
+            Stroke::new(
+                1.5,
+                if hovered {
+                    pal.text_secondary
+                } else {
+                    blend(pal.rail_track, pal.text_muted, 0.65)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let size_text = format_bytes_lang(file.length, lang);
+    let size_font = theme::font(FontWeight::Mono, 12.0);
+    let size_w = ui
+        .painter()
+        .layout_no_wrap(size_text.clone(), size_font.clone(), pal.text_muted)
+        .size()
+        .x;
+    let size_rect = Rect::from_min_max(
+        pos2(rect.right() - 12.0 - size_w, rect.top()),
+        pos2(rect.right() - 12.0, rect.bottom()),
+    );
+    ui.painter().text(
+        size_rect.center(),
+        Align2::CENTER_CENTER,
+        &size_text,
+        size_font,
+        pal.text_muted,
+    );
+    let name_rect = Rect::from_min_max(
+        pos2(rect.left() + 38.0, rect.top()),
+        pos2(size_rect.left() - 12.0, rect.bottom()),
+    );
+    let name_font = theme::font(FontWeight::Regular, 13.0);
+    let name_color = if file.selected {
+        pal.text
+    } else {
+        pal.text_muted
+    };
+    let display = elide(ui, &file.name, &name_font, name_color, name_rect.width());
+    ui.painter().text(
+        pos2(name_rect.left(), name_rect.center().y),
+        Align2::LEFT_CENTER,
+        display,
+        name_font,
+        name_color,
+    );
+
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let accessible = file.name.clone();
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::CheckBox, enabled, file.selected, accessible.clone())
+    });
+    response.on_hover_text(format!("{}\n{}", file.name, size_text));
+    activated
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_add_modal(
     ctx: &egui::Context,
+    lang: Language,
     pal: &Palette,
     area: Rect,
     pending: &PendingAddView,
     actions: &mut Vec<UiAction>,
 ) {
     let count = pending.names.len();
-    let card_w = 520.0;
-    let card_h = if pending.error.is_some() {
-        328.0
-    } else {
-        300.0
-    };
+    let card_w = 640.0_f32.min(area.width() - 48.0);
+    let error_extra = if pending.error.is_some() { 28.0 } else { 0.0 };
+    let wanted_h = 344.0 + 36.0 * pending.files.len() as f32 + error_extra;
+    let card_h = wanted_h
+        .clamp(360.0, 560.0)
+        .min((area.height() - 24.0).max(300.0));
     let card_pos = pos2(
         (area.center().x - card_w / 2.0).round(),
         (area.center().y - card_h / 2.0).round(),
@@ -1858,7 +2486,7 @@ fn draw_add_modal(
             text_node(
                 ui,
                 title_rect,
-                "Куда сохранить?",
+                pick(lang, "Куда сохранить?", "Where to save?"),
                 theme::font(FontWeight::SemiBold, 20.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -1866,19 +2494,21 @@ fn draw_add_modal(
                 None,
             );
 
-            let first = pending
-                .names
-                .first()
-                .map(String::as_str)
-                .unwrap_or("Торрент");
+            let first = pending.names.first().map(String::as_str).unwrap_or(pick(
+                lang,
+                "Торрент",
+                "Torrent",
+            ));
+            let selected_size = format_bytes_lang(pending.total_bytes, lang);
             let meta = if count <= 1 {
-                format!("{first} · {}", format_bytes(pending.total_bytes))
+                format!("{first} · {selected_size}")
             } else {
-                format!(
-                    "{first} и ещё {} · {}",
-                    count - 1,
-                    format_bytes(pending.total_bytes)
-                )
+                match lang {
+                    Language::Russian => format!("{first} и ещё {} · {selected_size}", count - 1),
+                    Language::English => {
+                        format!("{first} and {} more · {selected_size}", count - 1)
+                    }
+                }
             };
             let meta_rect = Rect::from_min_max(
                 pos2(inner.left(), inner.top() + 36.0),
@@ -1902,7 +2532,7 @@ fn draw_add_modal(
             text_node(
                 ui,
                 label_rect,
-                "Папка назначения",
+                pick(lang, "Папка назначения", "Destination folder"),
                 theme::font(FontWeight::Regular, 13.0),
                 pal.text_muted,
                 Align2::LEFT_CENTER,
@@ -1917,14 +2547,14 @@ fn draw_add_modal(
             );
             let full = pending.folder.display().to_string();
             let short = short_path(&pending.folder);
-            if destination_field(ui, field_rect, &short, &full, pal) {
+            if destination_field(ui, field_rect, &short, &full, pal, lang) {
                 result = Some(AddModalResult::ChooseFolder);
             }
 
             let preview_top = field_rect.bottom() + 8.0;
             let preview_bottom = preview_top + 20.0;
             if count <= 1 {
-                let prefix = "Файлы попадут в";
+                let prefix = pick(lang, "Файлы попадут в", "Files will go to");
                 let prefix_font = theme::font(FontWeight::Regular, 13.0);
                 let prefix_w = ui
                     .painter()
@@ -1972,7 +2602,11 @@ fn draw_add_modal(
                 text_node(
                     ui,
                     preview_rect,
-                    "Каждый торрент получит отдельную папку внутри выбранной",
+                    pick(
+                        lang,
+                        "Каждый торрент получит отдельную папку внутри выбранной",
+                        "Each torrent gets its own folder inside the selected one",
+                    ),
                     theme::font(FontWeight::Regular, 13.0),
                     pal.text_muted,
                     Align2::LEFT_CENTER,
@@ -1981,45 +2615,138 @@ fn draw_add_modal(
                 );
             }
 
-            if let Some(error) = &pending.error {
-                let error_top = preview_bottom + 8.0;
-                let error_rect = Rect::from_min_max(
-                    pos2(inner.left(), error_top),
-                    pos2(inner.right(), error_top + 20.0),
-                );
+            let selected_count = pending.files.iter().filter(|f| f.selected).count();
+            let all_selected = selected_count == pending.files.len() && !pending.files.is_empty();
+            let files_header_top = preview_bottom + 12.0;
+            let files_label = match lang {
+                Language::Russian => {
+                    format!("Файлы, {} из {}", selected_count, pending.files.len())
+                }
+                Language::English => {
+                    format!("Files, {} of {}", selected_count, pending.files.len())
+                }
+            };
+            let files_label_rect = Rect::from_min_max(
+                pos2(inner.left(), files_header_top),
+                pos2(inner.right() - 140.0, files_header_top + 28.0),
+            );
+            text_node(
+                ui,
+                files_label_rect,
+                &files_label,
+                theme::font(FontWeight::Regular, 13.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(files_label_rect.width()),
+                None,
+            );
+            let toggle_label = if all_selected {
+                pick(lang, "Снять все", "Select none")
+            } else {
+                pick(lang, "Выбрать все", "Select all")
+            };
+            let toggle_w = compact_button_width(ui, toggle_label);
+            let toggle_rect = Rect::from_min_size(
+                pos2(inner.right() - toggle_w, files_header_top),
+                vec2(toggle_w, 28.0),
+            );
+            let toggle_id = compact_button_id(ui, toggle_rect, toggle_label);
+            if compact_button(ui, toggle_rect, toggle_label, pal) {
+                result = Some(AddModalResult::SetAll(!all_selected));
+            }
+
+            let btn_y = inner.bottom() - 44.0;
+            let list_top = files_header_top + 36.0;
+            let error_rect = pending.error.as_ref().map(|error| {
+                let top = btn_y - 28.0;
+                let rect =
+                    Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right(), top + 20.0));
                 text_node(
                     ui,
-                    error_rect,
+                    rect,
                     error,
                     theme::font(FontWeight::Regular, 13.0),
                     pal.danger,
                     Align2::LEFT_CENTER,
-                    Some(error_rect.width()),
+                    Some(rect.width()),
                     None,
                 );
-            }
+                rect
+            });
+            let list_bottom = if error_rect.is_some() {
+                btn_y - 36.0
+            } else {
+                btn_y - 16.0
+            };
+            let list_rect = Rect::from_min_max(
+                pos2(inner.left(), list_top),
+                pos2(inner.right(), list_bottom.max(list_top + 34.0)),
+            );
+            let mut focus_ids: Vec<Id> = vec![toggle_id];
+            ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("pending-files")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let width = ui.available_width();
+                        for file in &pending.files {
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+                            let row_id = ui.make_persistent_id((
+                                "pending-file",
+                                file.torrent_index,
+                                file.file_index,
+                            ));
+                            focus_ids.push(row_id);
+                            if pending_file_row(ui, row_rect, row_id, file, pal, lang) {
+                                result = Some(AddModalResult::ToggleFile {
+                                    torrent_index: file.torrent_index,
+                                    file_index: file.file_index,
+                                    selected: !file.selected,
+                                });
+                            }
+                        }
+                    });
+            });
 
-            let btn_y = inner.bottom() - 44.0;
-            let w_load = button_width(ui, "Скачать", ButtonKind::Primary);
-            let w_cancel = button_width(ui, "Отмена", ButtonKind::Quiet);
+            let load_label = pick(lang, "Скачать", "Download");
+            let cancel_label = pick(lang, "Отмена", "Cancel");
+            let w_load = button_width(ui, load_label, ButtonKind::Primary);
+            let w_cancel = button_width(ui, cancel_label, ButtonKind::Quiet);
             let load_rect =
                 Rect::from_min_size(pos2(inner.right() - w_load, btn_y), vec2(w_load, 44.0));
             let cancel_rect = Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
 
-            let cancel_id = text_button_id(ui, "Отмена", cancel_rect);
-            let load_id = text_button_id(ui, "Скачать", load_rect);
+            let cancel_id = text_button_id(ui, cancel_label, cancel_rect);
+            let load_id = text_button_id(ui, load_label, load_rect);
             let field_id = destination_field_id(ui, field_rect);
             let any_focus = ui.ctx().memory(|mem| {
-                mem.has_focus(cancel_id) || mem.has_focus(load_id) || mem.has_focus(field_id)
+                mem.has_focus(cancel_id)
+                    || mem.has_focus(load_id)
+                    || mem.has_focus(field_id)
+                    || focus_ids.iter().any(|id| mem.has_focus(*id))
             });
             if !any_focus {
-                ui.ctx().memory_mut(|mem| mem.request_focus(load_id));
+                let initial = if selected_count > 0 {
+                    load_id
+                } else {
+                    cancel_id
+                };
+                ui.ctx().memory_mut(|mem| mem.request_focus(initial));
             }
 
-            if text_button(ui, cancel_rect, "Отмена", ButtonKind::Quiet, pal) {
+            if text_button(ui, cancel_rect, cancel_label, ButtonKind::Quiet, pal) {
                 result = Some(AddModalResult::Cancel);
             }
-            if text_button(ui, load_rect, "Скачать", ButtonKind::Primary, pal) {
+            if text_button_state(
+                ui,
+                load_rect,
+                load_label,
+                ButtonKind::Primary,
+                pal,
+                selected_count > 0,
+            ) {
                 result = Some(AddModalResult::Confirm);
             }
 
@@ -2043,6 +2770,16 @@ fn draw_add_modal(
         Some(AddModalResult::Cancel) => actions.push(UiAction::CancelAdd),
         Some(AddModalResult::ChooseFolder) => actions.push(UiAction::ChooseAddFolder),
         Some(AddModalResult::Confirm) => actions.push(UiAction::ConfirmAdd),
+        Some(AddModalResult::ToggleFile {
+            torrent_index,
+            file_index,
+            selected,
+        }) => actions.push(UiAction::TogglePendingFile {
+            torrent_index,
+            file_index,
+            selected,
+        }),
+        Some(AddModalResult::SetAll(selected)) => actions.push(UiAction::SetPendingAll(selected)),
         None => {}
     }
 }
@@ -2067,6 +2804,16 @@ fn draw_modal(
         (area.center().y - card_size.y / 2.0).round(),
     );
     let card_rect = Rect::from_min_size(card_pos, card_size);
+    let lang = state.lang;
+    let title = pick(lang, "Убрать загрузку?", "Remove download?");
+    let body = pick(
+        lang,
+        "«Оставить файлы» уберёт строку и сохранит папку. «Удалить файлы» сотрёт папку торрента целиком.",
+        "Keep files removes the row and keeps the folder. Delete files erases the torrent folder.",
+    );
+    let cancel_label = pick(lang, "Отмена", "Cancel");
+    let delete_label = pick(lang, "Удалить файлы", "Delete files");
+    let keep_label = pick(lang, "Оставить файлы", "Keep files");
     let mut result: Option<ModalResult> = None;
     let mut backdrop_clicked = false;
 
@@ -2086,14 +2833,12 @@ fn draw_modal(
             );
             let inner = card_rect.shrink2(vec2(28.0, 28.0));
 
-            let title_rect = Rect::from_min_max(
-                inner.left_top(),
-                pos2(inner.right(), inner.top() + 28.0),
-            );
+            let title_rect =
+                Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 28.0));
             text_node(
                 ui,
                 title_rect,
-                "Убрать загрузку?",
+                title,
                 theme::font(FontWeight::SemiBold, 20.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -2114,7 +2859,6 @@ fn draw_modal(
                 Some(name_rect.width()),
                 Some(&row.name),
             );
-            let body = "«Оставить файлы» уберёт строку и сохранит папку. «Удалить файлы» сотрёт папку торрента целиком.";
             let body_top = inner.top() + 68.0;
             wrapped_node(
                 ui,
@@ -2127,23 +2871,20 @@ fn draw_modal(
             );
 
             let btn_y = inner.bottom() - 44.0;
-            let w_keep = button_width(ui, "Оставить файлы", ButtonKind::Primary);
-            let w_del = button_width(ui, "Удалить файлы", ButtonKind::Danger);
-            let w_cancel = button_width(ui, "Отмена", ButtonKind::Quiet);
-            let keep_rect = Rect::from_min_size(
-                pos2(inner.right() - w_keep, btn_y),
-                vec2(w_keep, 44.0),
-            );
+            let w_keep = button_width(ui, keep_label, ButtonKind::Primary);
+            let w_del = button_width(ui, delete_label, ButtonKind::Danger);
+            let w_cancel = button_width(ui, cancel_label, ButtonKind::Quiet);
+            let keep_rect =
+                Rect::from_min_size(pos2(inner.right() - w_keep, btn_y), vec2(w_keep, 44.0));
             let delete_rect = Rect::from_min_size(
                 pos2(keep_rect.left() - 8.0 - w_del, btn_y),
                 vec2(w_del, 44.0),
             );
-            let cancel_rect =
-                Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
+            let cancel_rect = Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
 
-            let cancel_id = text_button_id(ui, "Отмена", cancel_rect);
-            let delete_id = text_button_id(ui, "Удалить файлы", delete_rect);
-            let keep_id = text_button_id(ui, "Оставить файлы", keep_rect);
+            let cancel_id = text_button_id(ui, cancel_label, cancel_rect);
+            let delete_id = text_button_id(ui, delete_label, delete_rect);
+            let keep_id = text_button_id(ui, keep_label, keep_rect);
             let any_focus = ui.ctx().memory(|mem| {
                 mem.has_focus(cancel_id) || mem.has_focus(delete_id) || mem.has_focus(keep_id)
             });
@@ -2151,13 +2892,13 @@ fn draw_modal(
                 ui.ctx().memory_mut(|mem| mem.request_focus(keep_id));
             }
 
-            if text_button(ui, cancel_rect, "Отмена", ButtonKind::Quiet, pal) {
+            if text_button(ui, cancel_rect, cancel_label, ButtonKind::Quiet, pal) {
                 result = Some(ModalResult::Cancel);
             }
-            if text_button(ui, delete_rect, "Удалить файлы", ButtonKind::Danger, pal) {
+            if text_button(ui, delete_rect, delete_label, ButtonKind::Danger, pal) {
                 result = Some(ModalResult::Delete);
             }
-            if text_button(ui, keep_rect, "Оставить файлы", ButtonKind::Primary, pal) {
+            if text_button(ui, keep_rect, keep_label, ButtonKind::Primary, pal) {
                 result = Some(ModalResult::Keep);
             }
 
@@ -2200,10 +2941,1154 @@ fn draw_modal(
     }
 }
 
+fn language_option(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    title: &str,
+    hint: &str,
+    selected: bool,
+    pal: &Palette,
+) -> bool {
+    let enabled = ui.is_enabled();
+    let mut response = ui.interact(rect, id, Sense::click());
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let fill = blend(
+        pal.surface,
+        pal.surface_hover,
+        hover_t.max(if pressed { 1.0 } else { 0.0 }),
+    );
+    let border = if selected {
+        pal.accent
+    } else {
+        blend(pal.border, pal.text_secondary, 0.35 * hover_t)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(12),
+        fill,
+        Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(13),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+    let inner = rect.shrink2(vec2(20.0, 0.0));
+    ui.painter().text(
+        pos2(inner.left(), rect.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font(FontWeight::Medium, 17.0),
+        pal.text,
+    );
+    ui.painter().text(
+        pos2(inner.left(), rect.center().y + 12.0),
+        Align2::LEFT_CENTER,
+        hint,
+        theme::font(FontWeight::Regular, 13.0),
+        pal.text_muted,
+    );
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, title));
+    activated
+}
+
+fn draw_language_chooser(
+    ctx: &egui::Context,
+    pal: &Palette,
+    area: Rect,
+    actions: &mut Vec<UiAction>,
+) {
+    let card_size = vec2(480.0_f32.min(area.width() - 48.0), 300.0);
+    let card_rect = Rect::from_min_size(
+        pos2(
+            (area.center().x - card_size.x / 2.0).round(),
+            (area.center().y - card_size.y / 2.0).round(),
+        ),
+        card_size,
+    );
+    let mut chosen: Option<Language> = None;
+    Area::new(Id::unique("rustload-language-modal"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (screen_rect, _) = ui.allocate_exact_size(area.size(), Sense::hover());
+            ui.painter()
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(170));
+            ui.painter().rect(
+                card_rect,
+                CornerRadius::same(18),
+                pal.surface,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Inside,
+            );
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
+            let mark_rect = Rect::from_center_size(
+                pos2(inner.left() + 16.0, inner.top() + 16.0),
+                vec2(32.0, 32.0),
+            );
+            brand::paint_mark(ui.painter(), mark_rect, pal);
+            let title_rect = Rect::from_min_max(
+                pos2(inner.left() + 48.0, inner.top()),
+                pos2(inner.right(), inner.top() + 32.0),
+            );
+            text_node(
+                ui,
+                title_rect,
+                "Choose language · Выберите язык",
+                theme::font(FontWeight::SemiBold, 20.0),
+                pal.text,
+                Align2::LEFT_CENTER,
+                Some(title_rect.width()),
+                None,
+            );
+            let sub_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 44.0),
+                pos2(inner.right(), inner.top() + 84.0),
+            );
+            wrapped_node(
+                ui,
+                sub_rect.min,
+                sub_rect.width(),
+                "The interface and notifications will use this language. Язык можно изменить позже в настройках.",
+                theme::font(FontWeight::Regular, 13.0),
+                pal.text_secondary,
+                false,
+            );
+
+            let btn_w = (inner.width() - 12.0) / 2.0;
+            let btn_top = inner.top() + 110.0;
+            let en_rect = Rect::from_min_size(pos2(inner.left(), btn_top), vec2(btn_w, 78.0));
+            let ru_rect = Rect::from_min_size(
+                pos2(en_rect.right() + 12.0, btn_top),
+                vec2(btn_w, 78.0),
+            );
+            let en_id = ui.make_persistent_id("choose-lang-en");
+            let ru_id = ui.make_persistent_id("choose-lang-ru");
+            if language_option(
+                ui,
+                en_rect,
+                en_id,
+                "English",
+                "Continue in English",
+                false,
+                pal,
+            ) {
+                chosen = Some(Language::English);
+            }
+            if language_option(
+                ui,
+                ru_rect,
+                ru_id,
+                "Русский",
+                "Продолжить на русском",
+                false,
+                pal,
+            ) {
+                chosen = Some(Language::Russian);
+            }
+            let any_focus = ui
+                .ctx()
+                .memory(|mem| mem.has_focus(en_id) || mem.has_focus(ru_id));
+            if !any_focus {
+                let system = crate::i18n::system_language();
+                let id = if system == Language::Russian {
+                    ru_id
+                } else {
+                    en_id
+                };
+                ui.ctx().memory_mut(|mem| mem.request_focus(id));
+            }
+            let hint_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.bottom() - 24.0),
+                pos2(inner.right(), inner.bottom()),
+            );
+            text_node(
+                ui,
+                hint_rect,
+                "You can change this later in Settings. Язык можно изменить в настройках.",
+                theme::font(FontWeight::Regular, 12.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(hint_rect.width()),
+                None,
+            );
+        });
+    if chosen.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        chosen = Some(crate::i18n::system_language());
+    }
+    if let Some(lang) = chosen {
+        actions.push(UiAction::ChooseLanguage(lang));
+    }
+}
+
+fn draw_whats_new_modal(
+    ctx: &egui::Context,
+    lang: Language,
+    pal: &Palette,
+    area: Rect,
+    notes: &ReleaseNotes,
+    actions: &mut Vec<UiAction>,
+) {
+    let card_w = 640.0_f32.min(area.width() - 48.0);
+    let card_h = (area.height() - 24.0).clamp(320.0, 560.0);
+    let card_rect = Rect::from_min_size(
+        pos2(
+            (area.center().x - card_w / 2.0).round(),
+            (area.center().y - card_h / 2.0).round(),
+        ),
+        vec2(card_w, card_h),
+    );
+    let title = match lang {
+        Language::Russian => format!("Что нового в RustLoad {}", notes.version),
+        Language::English => format!("What's new in RustLoad {}", notes.version),
+    };
+    let close_label = pick(lang, "Понятно", "Got it");
+    let mut closed = false;
+    let mut backdrop_clicked = false;
+    Area::new(Id::unique("rustload-whats-new"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (screen_rect, backdrop) = ui.allocate_exact_size(area.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect(
+                card_rect,
+                CornerRadius::same(18),
+                pal.surface,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Inside,
+            );
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
+            let title_rect =
+                Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 30.0));
+            text_node(
+                ui,
+                title_rect,
+                &title,
+                theme::font(FontWeight::SemiBold, 22.0),
+                pal.text,
+                Align2::LEFT_CENTER,
+                Some(title_rect.width()),
+                Some(&title),
+            );
+            let meta = match (&notes.date, lang) {
+                (Some(date), Language::Russian) => format!("Версия {} · {date}", notes.version),
+                (Some(date), Language::English) => format!("Version {} · {date}", notes.version),
+                (None, Language::Russian) => format!("Версия {}", notes.version),
+                (None, Language::English) => format!("Version {}", notes.version),
+            };
+            let meta_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 38.0),
+                pos2(inner.right(), inner.top() + 58.0),
+            );
+            text_node(
+                ui,
+                meta_rect,
+                &meta,
+                theme::font(FontWeight::Mono, 13.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(meta_rect.width()),
+                None,
+            );
+
+            let btn_y = inner.bottom() - 44.0;
+            let scroll_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 72.0),
+                pos2(inner.right(), btn_y - 16.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("whats-new-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let width = scroll_rect.width();
+                        let heading_font = theme::font(FontWeight::Medium, 15.0);
+                        let item_font = theme::font(FontWeight::Regular, 14.0);
+                        for (section_idx, section) in notes.sections.iter().enumerate() {
+                            if section_idx > 0 {
+                                ui.add_space(14.0);
+                            }
+                            if !section.title.is_empty() {
+                                let (heading_rect, _) =
+                                    ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                                text_node(
+                                    ui,
+                                    heading_rect,
+                                    &section.title,
+                                    heading_font.clone(),
+                                    pal.text,
+                                    Align2::LEFT_CENTER,
+                                    Some(width),
+                                    None,
+                                );
+                                ui.add_space(4.0);
+                            }
+                            for item in &section.items {
+                                let text_width = width - 22.0;
+                                let height =
+                                    wrapped_height(ui, item, item_font.clone(), text_width);
+                                let (item_rect, _) = ui.allocate_exact_size(
+                                    vec2(width, height + 10.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    pos2(item_rect.left() + 5.0, item_rect.top() + 10.0),
+                                    2.2,
+                                    pal.accent,
+                                );
+                                wrapped_node(
+                                    ui,
+                                    pos2(item_rect.left() + 22.0, item_rect.top()),
+                                    text_width,
+                                    item,
+                                    item_font.clone(),
+                                    pal.text_secondary,
+                                    false,
+                                );
+                            }
+                        }
+                        ui.add_space(4.0);
+                    });
+            });
+
+            let w_close = button_width(ui, close_label, ButtonKind::Primary);
+            let close_rect =
+                Rect::from_min_size(pos2(inner.right() - w_close, btn_y), vec2(w_close, 44.0));
+            let close_id = text_button_id(ui, close_label, close_rect);
+            if !ui.ctx().memory(|mem| mem.has_focus(close_id)) {
+                ui.ctx().memory_mut(|mem| mem.request_focus(close_id));
+            }
+            if text_button(ui, close_rect, close_label, ButtonKind::Primary, pal) {
+                closed = true;
+            }
+            if backdrop.clicked() {
+                let pos = ui.input(|i| i.pointer.interact_pos());
+                if pos.is_some_and(|p| !card_rect.contains(p)) {
+                    backdrop_clicked = true;
+                }
+            }
+        });
+    if !closed && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        closed = true;
+    }
+    if !closed && backdrop_clicked {
+        closed = true;
+    }
+    if closed {
+        actions.push(UiAction::DismissWhatsNew);
+    }
+}
+
+fn segmented_option_id(ui: &Ui, rect: Rect, label: &str) -> Id {
+    ui.scope_id().with((
+        "segmented",
+        label,
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+    ))
+}
+
+fn segmented_option(ui: &mut Ui, rect: Rect, label: &str, selected: bool, pal: &Palette) -> bool {
+    let enabled = ui.is_enabled();
+    let id = segmented_option_id(ui, rect, label);
+    let mut response = ui.interact(rect, id, Sense::click());
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let fill = if selected {
+        pal.surface_hover
+    } else {
+        blend(
+            pal.bg,
+            pal.surface_hover,
+            0.5 * hover_t.max(if pressed { 1.0 } else { 0.0 }),
+        )
+    };
+    let border = if selected {
+        pal.text_secondary
+    } else if hovered {
+        blend(pal.border, pal.text_muted, 0.7)
+    } else {
+        blend(pal.border, pal.text_muted, 0.45)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font(FontWeight::Medium, 13.0),
+        if selected {
+            pal.text
+        } else {
+            pal.text_secondary
+        },
+    );
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, label));
+    activated
+}
+
+fn settings_checkbox_id(ui: &Ui, rect: Rect, key: &str) -> Id {
+    ui.scope_id().with((
+        "settings-check",
+        key,
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+    ))
+}
+
+fn settings_checkbox(
+    ui: &mut Ui,
+    rect: Rect,
+    key: &str,
+    title: &str,
+    hint: &str,
+    selected: bool,
+    pal: &Palette,
+) -> bool {
+    let enabled = ui.is_enabled();
+    let id = settings_checkbox_id(ui, rect, key);
+    let mut response = ui.interact(rect, id, Sense::click());
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    if hovered || pressed {
+        ui.painter().rect_filled(
+            rect.expand2(vec2(8.0, 0.0)),
+            CornerRadius::same(10),
+            if pressed {
+                pal.surface_hover
+            } else {
+                blend(pal.surface, pal.surface_hover, 0.6)
+            },
+        );
+    }
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand2(vec2(8.0, 0.0)).shrink(1.0),
+            CornerRadius::same(10),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+    let box_rect =
+        Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(20.0, 20.0));
+    if selected {
+        ui.painter()
+            .rect_filled(box_rect, CornerRadius::same(6), pal.accent);
+        icons::paint(
+            ui.painter(),
+            Icon::Check,
+            Rect::from_center_size(box_rect.center(), vec2(13.0, 13.0)),
+            pal.bg,
+        );
+    } else {
+        ui.painter().rect(
+            box_rect,
+            CornerRadius::same(6),
+            Color32::TRANSPARENT,
+            Stroke::new(
+                1.5,
+                if hovered {
+                    pal.text_secondary
+                } else {
+                    blend(pal.rail_track, pal.text_muted, 0.65)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let text_left = rect.left() + 40.0;
+    ui.painter().text(
+        pos2(text_left, rect.top() + 15.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font(FontWeight::Medium, 14.0),
+        pal.text,
+    );
+    ui.painter().text(
+        pos2(text_left, rect.top() + 36.0),
+        Align2::LEFT_CENTER,
+        hint,
+        theme::font(FontWeight::Regular, 12.0),
+        pal.text_muted,
+    );
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, selected, title));
+    activated
+}
+
+fn settings_input_id(ui: &Ui, key: &str) -> Id {
+    ui.make_persistent_id(("settings-input", key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settings_input(
+    ui: &mut Ui,
+    rect: Rect,
+    key: &str,
+    value: &mut String,
+    placeholder: &str,
+    accessible_label: &str,
+    pal: &Palette,
+) -> Id {
+    let id = settings_input_id(ui, key);
+    let focused = ui.memory(|mem| mem.has_focus(id));
+    let hovered = ui.rect_contains_pointer(rect);
+    let border = if focused {
+        pal.accent
+    } else if hovered {
+        blend(pal.border, pal.text_secondary, 0.4)
+    } else {
+        pal.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        pal.bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let text_rect = rect.shrink2(vec2(12.0, 8.0));
+    let text_rect = Rect::from_center_size(text_rect.center(), vec2(text_rect.width(), 24.0));
+    let response = ui.put(
+        text_rect,
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::same(0))
+            .font(theme::font(FontWeight::Mono, 14.0))
+            .text_color(pal.text)
+            .hint_text(placeholder.to_owned())
+            .desired_width(text_rect.width()),
+    );
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::TextInput, enabled, accessible_label));
+    id
+}
+
+fn settings_section_title(ui: &mut Ui, width: f32, title: &str, pal: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left(), rect.bottom() - 12.0),
+        Align2::LEFT_CENTER,
+        title,
+        theme::font(FontWeight::Regular, 13.0),
+        pal.text_muted,
+    );
+}
+
+fn draw_settings_modal(
+    ctx: &egui::Context,
+    lang: Language,
+    draft: &mut SettingsDraft,
+    update: &UpdateView,
+    pal: &Palette,
+    area: Rect,
+    actions: &mut Vec<UiAction>,
+) {
+    let card_w = 720.0_f32.min(area.width() - 48.0);
+    let card_h = (area.height() - 24.0).clamp(360.0, 820.0);
+    let card_rect = Rect::from_min_size(
+        pos2(
+            (area.center().x - card_w / 2.0).round(),
+            (area.center().y - card_h / 2.0).round(),
+        ),
+        vec2(card_w, card_h),
+    );
+    let title = pick(lang, "Настройки", "Settings");
+    let cancel_label = pick(lang, "Отмена", "Cancel");
+    let save_label = pick(lang, "Сохранить", "Save");
+    let mut result: Option<SettingsAction> = None;
+    let mut backdrop_clicked = false;
+
+    Area::new(Id::unique("rustload-settings"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (screen_rect, backdrop) = ui.allocate_exact_size(area.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect(
+                card_rect,
+                CornerRadius::same(18),
+                pal.surface,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Inside,
+            );
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
+            let title_rect =
+                Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 28.0));
+            text_node(
+                ui,
+                title_rect,
+                title,
+                theme::font(FontWeight::SemiBold, 20.0),
+                pal.text,
+                Align2::LEFT_CENTER,
+                Some(title_rect.width()),
+                None,
+            );
+
+            let btn_y = inner.bottom() - 44.0;
+            let error_rect = draft.error.as_ref().map(|error| {
+                let r = Rect::from_min_max(
+                    pos2(inner.left(), btn_y - 28.0),
+                    pos2(inner.right(), btn_y - 8.0),
+                );
+                text_node(
+                    ui,
+                    r,
+                    error,
+                    theme::font(FontWeight::Regular, 13.0),
+                    pal.danger,
+                    Align2::LEFT_CENTER,
+                    Some(r.width()),
+                    Some(error),
+                );
+                r
+            });
+            let scroll_bottom = if error_rect.is_some() {
+                btn_y - 36.0
+            } else {
+                btn_y - 16.0
+            };
+            let scroll_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 44.0),
+                pos2(inner.right(), scroll_bottom),
+            );
+            let mut focus_ids: Vec<Id> = Vec::new();
+
+            ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let width = scroll_rect.width();
+                        let row_h = 64.0;
+                        let check_h = 56.0;
+                        let divider = |ui: &mut Ui, rect: Rect| {
+                            ui.painter().line_segment(
+                                [
+                                    pos2(rect.left(), rect.bottom()),
+                                    pos2(rect.right(), rect.bottom()),
+                                ],
+                                Stroke::new(1.0, pal.border),
+                            );
+                        };
+                        let setting_text = |ui: &mut Ui, rect: Rect, title: &str, hint: &str| {
+                            ui.painter().text(
+                                pos2(rect.left(), rect.top() + 17.0),
+                                Align2::LEFT_CENTER,
+                                title,
+                                theme::font(FontWeight::Medium, 14.0),
+                                pal.text,
+                            );
+                            ui.painter().text(
+                                pos2(rect.left(), rect.top() + 39.0),
+                                Align2::LEFT_CENTER,
+                                hint,
+                                theme::font(FontWeight::Regular, 12.0),
+                                pal.text_muted,
+                            );
+                        };
+
+                        settings_section_title(ui, width, pick(lang, "Основное", "General"), pal);
+
+                        // Language.
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "Язык", "Language"),
+                            pick(
+                                lang,
+                                "Язык интерфейса и уведомлений",
+                                "Language of the interface and notifications",
+                            ),
+                        );
+                        let seg_w = 104.0;
+                        let seg_h = 36.0;
+                        let ru_rect = Rect::from_min_size(
+                            pos2(
+                                row.right() - seg_w * 2.0 - 6.0,
+                                row.center().y - seg_h / 2.0,
+                            ),
+                            vec2(seg_w, seg_h),
+                        );
+                        let en_rect = Rect::from_min_size(
+                            pos2(ru_rect.right() + 6.0, ru_rect.top()),
+                            vec2(seg_w, seg_h),
+                        );
+                        focus_ids.push(segmented_option_id(ui, ru_rect, "Русский"));
+                        focus_ids.push(segmented_option_id(ui, en_rect, "English"));
+                        if segmented_option(
+                            ui,
+                            ru_rect,
+                            "Русский",
+                            draft.language == Language::Russian,
+                            pal,
+                        ) {
+                            draft.language = Language::Russian;
+                        }
+                        if segmented_option(
+                            ui,
+                            en_rect,
+                            "English",
+                            draft.language == Language::English,
+                            pal,
+                        ) {
+                            draft.language = Language::English;
+                        }
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        let title = pick(lang, "Запускать вместе с Windows", "Start with Windows");
+                        let hint = pick(
+                            lang,
+                            "Открывать RustLoad автоматически после входа в систему",
+                            "Open RustLoad automatically after you sign in",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "autostart"));
+                        if settings_checkbox(
+                            ui,
+                            row,
+                            "autostart",
+                            title,
+                            hint,
+                            draft.start_with_windows,
+                            pal,
+                        ) {
+                            draft.start_with_windows = !draft.start_with_windows;
+                        }
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        let title = pick(
+                            lang,
+                            "Запускать свёрнутым в трей",
+                            "Start minimized to tray",
+                        );
+                        let hint = pick(
+                            lang,
+                            "Окно откроется только по нажатию на значок в трее",
+                            "The window opens only when you click the tray icon",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "minimized"));
+                        if settings_checkbox(
+                            ui,
+                            row,
+                            "minimized",
+                            title,
+                            hint,
+                            draft.start_minimized,
+                            pal,
+                        ) {
+                            draft.start_minimized = !draft.start_minimized;
+                        }
+                        divider(ui, row);
+
+                        ui.add_space(18.0);
+                        settings_section_title(
+                            ui,
+                            width,
+                            pick(lang, "Скорость и раздача", "Speed and seeding"),
+                            pal,
+                        );
+
+                        let field_w = 168.0;
+                        let field_h = 40.0;
+                        let limit_hint = pick(
+                            lang,
+                            "КБ/с. Пусто или 0: без ограничения",
+                            "KB/s. Empty or 0: unlimited",
+                        );
+                        let placeholder = pick(lang, "Без ограничения", "Unlimited");
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "Ограничение скачивания", "Download limit"),
+                            limit_hint,
+                        );
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - field_w, row.center().y - field_h / 2.0),
+                            vec2(field_w, field_h),
+                        );
+                        focus_ids.push(settings_input_id(ui, "download_limit"));
+                        let download_label = pick(lang, "Ограничение скачивания", "Download limit");
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "download_limit",
+                            &mut draft.download_limit,
+                            placeholder,
+                            download_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "Ограничение отдачи", "Upload limit"),
+                            limit_hint,
+                        );
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - field_w, row.center().y - field_h / 2.0),
+                            vec2(field_w, field_h),
+                        );
+                        focus_ids.push(settings_input_id(ui, "upload_limit"));
+                        let upload_label = pick(lang, "Ограничение отдачи", "Upload limit");
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "upload_limit",
+                            &mut draft.upload_limit,
+                            placeholder,
+                            upload_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(
+                                lang,
+                                "Остановить отдачу после ratio",
+                                "Stop seeding after ratio",
+                            ),
+                            pick(
+                                lang,
+                                "Например 1,5. Пусто или 0: не останавливать",
+                                "For example 1.5. Empty or 0: never stop",
+                            ),
+                        );
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - field_w, row.center().y - field_h / 2.0),
+                            vec2(field_w, field_h),
+                        );
+                        let ratio_placeholder = pick(lang, "Никогда", "Never");
+                        focus_ids.push(settings_input_id(ui, "stop_ratio"));
+                        let ratio_label = pick(
+                            lang,
+                            "Остановить отдачу после ratio",
+                            "Stop seeding after ratio",
+                        );
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "stop_ratio",
+                            &mut draft.stop_ratio,
+                            ratio_placeholder,
+                            ratio_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        let title = pick(
+                            lang,
+                            "Ставить на паузу после завершения",
+                            "Pause after completion",
+                        );
+                        let hint = pick(
+                            lang,
+                            "Загрузка остановится сразу после завершения",
+                            "The download stops as soon as it completes",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "pause_on_complete"));
+                        if settings_checkbox(
+                            ui,
+                            row,
+                            "pause_on_complete",
+                            title,
+                            hint,
+                            draft.pause_on_complete,
+                            pal,
+                        ) {
+                            draft.pause_on_complete = !draft.pause_on_complete;
+                        }
+                        divider(ui, row);
+
+                        ui.add_space(18.0);
+                        settings_section_title(ui, width, pick(lang, "Обновления", "Updates"), pal);
+
+                        let update_row_h = 72.0;
+                        let (row, _) =
+                            ui.allocate_exact_size(vec2(width, update_row_h), Sense::hover());
+                        let (status, status_color) = update_status_text(update, lang, pal);
+                        let btn_label = update_button_label(update, lang);
+                        let busy = matches!(
+                            update,
+                            UpdateView::Checking
+                                | UpdateView::Downloading { .. }
+                                | UpdateView::Installing { .. }
+                        );
+                        let actionable = matches!(update, UpdateView::Available { .. });
+                        let btn_w = if actionable {
+                            update_button_width(ui, &btn_label)
+                        } else {
+                            button_width(ui, &btn_label, ButtonKind::Secondary)
+                        };
+                        let btn_rect = Rect::from_min_size(
+                            pos2(row.right() - btn_w, row.center().y - 20.0),
+                            vec2(btn_w, 40.0),
+                        );
+                        let text_right = btn_rect.left() - 16.0;
+                        ui.painter().text(
+                            pos2(row.left(), row.top() + 22.0),
+                            Align2::LEFT_CENTER,
+                            format!("RustLoad {}", env!("CARGO_PKG_VERSION")),
+                            theme::font(FontWeight::Medium, 14.0),
+                            pal.text,
+                        );
+                        let status_rect = Rect::from_min_max(
+                            pos2(row.left(), row.top() + 36.0),
+                            pos2(text_right, row.top() + 58.0),
+                        );
+                        text_node(
+                            ui,
+                            status_rect,
+                            &status,
+                            theme::font(FontWeight::Regular, 12.0),
+                            status_color,
+                            Align2::LEFT_CENTER,
+                            Some(status_rect.width()),
+                            if status.is_empty() {
+                                None
+                            } else {
+                                Some(&status)
+                            },
+                        );
+                        if actionable {
+                            let tip = match update {
+                                UpdateView::Available { version, .. } => format!(
+                                    "{} {version}",
+                                    pick(lang, "Доступна версия", "Version available")
+                                ),
+                                _ => String::new(),
+                            };
+                            if update_button(ui, btn_rect, &btn_label, true, &tip, pal) {
+                                result = Some(SettingsAction::StartUpdate);
+                            }
+                        } else {
+                            let id = text_button_id(ui, &btn_label, btn_rect);
+                            focus_ids.push(id);
+                            if text_button_state(
+                                ui,
+                                btn_rect,
+                                &btn_label,
+                                ButtonKind::Secondary,
+                                pal,
+                                !busy,
+                            ) {
+                                result = Some(SettingsAction::CheckUpdates);
+                            }
+                        }
+                        divider(ui, row);
+                    });
+            });
+
+            let w_save = button_width(ui, save_label, ButtonKind::Primary);
+            let w_cancel = button_width(ui, cancel_label, ButtonKind::Quiet);
+            let save_rect =
+                Rect::from_min_size(pos2(inner.right() - w_save, btn_y), vec2(w_save, 44.0));
+            let cancel_rect = Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
+            let save_id = text_button_id(ui, save_label, save_rect);
+            let cancel_id = text_button_id(ui, cancel_label, cancel_rect);
+            focus_ids.push(save_id);
+            focus_ids.push(cancel_id);
+            let any_focus = ui
+                .ctx()
+                .memory(|mem| focus_ids.iter().any(|id| mem.has_focus(*id)));
+            if !any_focus {
+                ui.ctx().memory_mut(|mem| mem.request_focus(save_id));
+            }
+            if text_button(ui, cancel_rect, cancel_label, ButtonKind::Quiet, pal) {
+                result = Some(SettingsAction::Close);
+            }
+            if text_button(ui, save_rect, save_label, ButtonKind::Primary, pal) {
+                result = Some(SettingsAction::Save(draft.clone()));
+            }
+            if backdrop.clicked() {
+                let pos = ui.input(|i| i.pointer.interact_pos());
+                if pos.is_some_and(|p| !card_rect.contains(p)) {
+                    backdrop_clicked = true;
+                }
+            }
+        });
+
+    if result.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        result = Some(SettingsAction::Close);
+    }
+    if result.is_none() && backdrop_clicked {
+        result = Some(SettingsAction::Close);
+    }
+    match result {
+        Some(SettingsAction::Close) => actions.push(UiAction::CloseSettings),
+        Some(SettingsAction::Save(draft)) => actions.push(UiAction::SaveSettings(draft)),
+        Some(SettingsAction::CheckUpdates) => actions.push(UiAction::CheckUpdates),
+        Some(SettingsAction::StartUpdate) => actions.push(UiAction::StartUpdate),
+        None => {}
+    }
+}
+
+enum SettingsAction {
+    Close,
+    Save(SettingsDraft),
+    CheckUpdates,
+    StartUpdate,
+}
+
+fn update_button_label(update: &UpdateView, lang: Language) -> String {
+    match update {
+        UpdateView::Available { .. } => pick(lang, "Обновить", "Update").to_owned(),
+        UpdateView::Checking => pick(lang, "Проверяем…", "Checking…").to_owned(),
+        UpdateView::Downloading {
+            received, total, ..
+        } => {
+            if *total > 0 {
+                let pct = ((*received as u128 * 100) / *total as u128).min(100);
+                match lang {
+                    Language::Russian => format!("Загрузка {pct}%"),
+                    Language::English => format!("Downloading {pct}%"),
+                }
+            } else {
+                pick(lang, "Загрузка…", "Downloading…").to_owned()
+            }
+        }
+        UpdateView::Installing { .. } => pick(lang, "Перезапуск…", "Restarting…").to_owned(),
+        _ => pick(lang, "Проверить обновления", "Check for updates").to_owned(),
+    }
+}
+
+fn update_status_text(update: &UpdateView, lang: Language, pal: &Palette) -> (String, Color32) {
+    match update {
+        UpdateView::Idle => (
+            pick(
+                lang,
+                "Нажмите «Проверить обновления», чтобы проверить новую версию",
+                "Click Check for updates to look for a new version",
+            )
+            .to_owned(),
+            pal.text_muted,
+        ),
+        UpdateView::Checking => (
+            pick(lang, "Проверяем обновления…", "Checking for updates…").to_owned(),
+            pal.text_secondary,
+        ),
+        UpdateView::UpToDate => (
+            pick(
+                lang,
+                "Установлена последняя версия",
+                "You are on the latest version",
+            )
+            .to_owned(),
+            pal.text_secondary,
+        ),
+        UpdateView::Available { version, .. } => (
+            match lang {
+                Language::Russian => format!("Доступна версия {version}"),
+                Language::English => format!("Version {version} is available"),
+            },
+            pal.text_secondary,
+        ),
+        UpdateView::Downloading {
+            version,
+            received,
+            total,
+        } => {
+            let text = if *total > 0 {
+                let pct = ((*received as u128 * 100) / *total as u128).min(100);
+                match lang {
+                    Language::Russian => format!("Скачиваем обновление {version}… {pct}%"),
+                    Language::English => format!("Downloading update {version}… {pct}%"),
+                }
+            } else {
+                match lang {
+                    Language::Russian => format!("Скачиваем обновление {version}…"),
+                    Language::English => format!("Downloading update {version}…"),
+                }
+            };
+            (text, pal.text_secondary)
+        }
+        UpdateView::Installing { version } => (
+            match lang {
+                Language::Russian => format!("Устанавливаем версию {version} и перезапускаем"),
+                Language::English => format!("Installing version {version} and restarting"),
+            },
+            pal.text_secondary,
+        ),
+        UpdateView::Failed { message } => (message.clone(), pal.danger),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Banner, EngineSnapshot, FatalError, LoadState, TorrentStatus, TorrentView};
+    use crate::store::{BehaviorSettings, SpeedSettings, ThemeChoice};
     use crate::theme::{self, ThemeMode};
     use egui::accesskit::Role;
     use egui_kittest::Harness;
@@ -2309,6 +4194,7 @@ mod tests {
             download_dir: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
             tuning_line: "Авторежим · 8 потоков · до 128 пиров".to_owned(),
             wake_seq: 0,
+            lang: Language::Russian,
         }
     }
 
@@ -2598,12 +4484,306 @@ mod tests {
         assert_eq!(h.state().ui.modal, None);
     }
 
+    fn test_config() -> Config {
+        Config {
+            download_dir: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
+            theme: ThemeChoice::Dark,
+            language: Language::Russian,
+            speed: SpeedSettings::default(),
+            behavior: BehaviorSettings::default(),
+            window: None,
+            whats_new_seen: None,
+        }
+    }
+
+    #[test]
+    fn settings_button_opens_modal_and_saves_draft() {
+        let mut h = harness(
+            UiState::new(base_snapshot(vec![downloading_row()]), ThemeMode::Dark),
+            (1000.0, 680.0),
+        );
+        h.run();
+        h.get_by_label("Настройки").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::OpenSettings));
+
+        let mut draft = SettingsDraft::from_config(&test_config());
+        draft.download_limit = "2048".to_owned();
+        draft.upload_limit = "512".to_owned();
+        draft.stop_ratio = "1.5".to_owned();
+        draft.pause_on_complete = true;
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.settings = Some(draft);
+        state.update = UpdateView::UpToDate;
+        let mut h = harness(state, (1000.0, 900.0));
+        h.run();
+        h.get_by_role_and_label(Role::Label, "Настройки");
+        h.get_by_label("Русский");
+        h.get_by_label("Запускать вместе с Windows");
+        h.get_by_label("Запускать свёрнутым в трей");
+        h.get_by_label("Ставить на паузу после завершения");
+        h.get_by_role_and_label(Role::TextInput, "Ограничение скачивания");
+        h.get_by_role_and_label(Role::TextInput, "Ограничение отдачи");
+        h.get_by_role_and_label(Role::TextInput, "Остановить отдачу после ratio");
+
+        h.get_by_label("English").click();
+        h.run();
+        assert_eq!(
+            h.state().ui.settings.as_ref().unwrap().language,
+            Language::English
+        );
+        h.get_by_label("Запускать вместе с Windows").click();
+        h.run();
+        assert!(h.state().ui.settings.as_ref().unwrap().start_with_windows);
+
+        h.get_by_label("Проверить обновления").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
+
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let actions = take_actions(&mut h);
+        let saved = actions
+            .iter()
+            .find_map(|action| match action {
+                UiAction::SaveSettings(draft) => Some(draft.clone()),
+                _ => None,
+            })
+            .expect("SaveSettings action");
+        assert_eq!(saved.language, Language::English);
+        assert!(saved.start_with_windows);
+        assert_eq!(saved.download_limit, "2048");
+        assert_eq!(saved.stop_ratio, "1.5");
+        assert!(saved.pause_on_complete);
+
+        h.get_by_label("Отмена").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CloseSettings));
+    }
+
+    #[test]
+    fn settings_update_check_and_error_state() {
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        let mut draft = SettingsDraft::from_config(&test_config());
+        draft.error = Some("Проверьте числа".to_owned());
+        state.settings = Some(draft);
+        state.update = UpdateView::Failed {
+            message: "Не удалось проверить обновления".to_owned(),
+        };
+        let mut h = harness(state, (1000.0, 900.0));
+        h.run();
+        h.get_by_label("Проверьте числа");
+        h.get_by_label("Не удалось проверить обновления");
+        h.get_by_label("Проверить обновления").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CloseSettings));
+
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.settings = Some(SettingsDraft::from_config(&test_config()));
+        state.update = UpdateView::Available {
+            version: "0.2.0".to_owned(),
+            size: 1234,
+        };
+        let mut h = harness(state, (1000.0, 900.0));
+        h.run();
+        h.query_all_by_label("Обновить").last().unwrap().click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::StartUpdate));
+    }
+
+    #[test]
+    fn update_button_appears_only_when_update_available() {
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.update = UpdateView::Available {
+            version: "0.2.0".to_owned(),
+            size: 100,
+        };
+        let mut h = harness(state, (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Обновить").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::StartUpdate));
+
+        let mut downloading = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        downloading.update = UpdateView::Downloading {
+            version: "0.2.0".to_owned(),
+            received: 50,
+            total: 100,
+        };
+        let mut h = harness(downloading, (1000.0, 680.0));
+        h.run();
+        let button = h.get_by_label("Загрузка 50%");
+        button.click();
+        h.run();
+        assert!(take_actions(&mut h).is_empty());
+    }
+
+    #[test]
+    fn pause_all_button_visibility_and_actions() {
+        let mut h = harness(
+            UiState::new(base_snapshot(sample_rows()), ThemeMode::Dark),
+            (1000.0, 1080.0),
+        );
+        h.run();
+        h.get_by_label("Пауза всех").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::PauseAll));
+
+        let paused_rows = vec![
+            view("a", "first.iso", TorrentStatus::Paused, 10, 100, 0, 0, None),
+            view(
+                "b",
+                "second.iso",
+                TorrentStatus::Paused,
+                20,
+                200,
+                0,
+                0,
+                None,
+            ),
+        ];
+        let mut h = harness(
+            UiState::new(base_snapshot(paused_rows), ThemeMode::Dark),
+            (1000.0, 680.0),
+        );
+        h.run();
+        h.get_by_label("Продолжить всех").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::ResumeAll));
+
+        let single_paused = vec![view(
+            "a",
+            "only.iso",
+            TorrentStatus::Paused,
+            10,
+            100,
+            0,
+            0,
+            None,
+        )];
+        let mut h = harness(
+            UiState::new(base_snapshot(single_paused), ThemeMode::Dark),
+            (1000.0, 680.0),
+        );
+        h.run();
+        assert!(h.query_by_label("Продолжить всех").is_none());
+        assert!(h.query_by_label("Пауза всех").is_none());
+    }
+
+    #[test]
+    fn language_chooser_picks_language() {
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.language_chooser = true;
+        let mut h = harness(state, (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Choose language · Выберите язык");
+        h.get_by_label("English").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::ChooseLanguage(Language::English)));
+
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.language_chooser = true;
+        let mut h = harness(state, (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Русский").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::ChooseLanguage(Language::Russian)));
+    }
+
+    #[test]
+    fn whats_new_modal_shows_notes_and_closes() {
+        let notes = ReleaseNotes {
+            version: "0.2.0".to_owned(),
+            date: Some("2026-12-21".to_owned()),
+            sections: vec![crate::changelog::NotesSection {
+                title: "Добавлено".to_owned(),
+                items: vec![
+                    "Кнопка обновления".to_owned(),
+                    "Выбор файлов в торренте".to_owned(),
+                ],
+            }],
+        };
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.whats_new = Some(notes);
+        let mut h = harness(state, (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Что нового в RustLoad 0.2.0");
+        h.get_by_label("Версия 0.2.0 · 2026-12-21");
+        h.get_by_label("Добавлено");
+        h.get_by_label("Кнопка обновления");
+        h.get_by_label("Понятно").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::DismissWhatsNew));
+
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        state.whats_new = Some(ReleaseNotes {
+            version: "0.2.0".to_owned(),
+            date: None,
+            sections: vec![crate::changelog::NotesSection {
+                title: "Added".to_owned(),
+                items: vec!["One".to_owned()],
+            }],
+        });
+        let mut h = harness(state, (1000.0, 680.0));
+        h.run();
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::DismissWhatsNew));
+    }
+
+    #[test]
+    fn english_interface_labels() {
+        let mut snapshot = base_snapshot(vec![downloading_row()]);
+        snapshot.lang = Language::English;
+        snapshot.tuning_line = "Auto mode · 8 threads · up to 128 peers".to_owned();
+        let mut h = harness(UiState::new(snapshot, ThemeMode::Light), (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Open .torrent");
+        h.get_by_label("Settings");
+        h.get_by_label("Change theme");
+        h.get_by_label("Save to: Downloads\\RustLoad");
+        assert_eq!(h.query_all_by_label("24.8").count(), 2);
+        assert_eq!(h.query_all_by_label("MB/s").count(), 2);
+        h.get_by_label("Support the author");
+        h.get_by_label("1 download");
+    }
+
     fn pending_single() -> PendingAddView {
+        let mib = 1024 * 1024;
+        let name = "debian-13.1.0-amd64-netinst.iso".to_owned();
+        let files = vec![
+            PendingFileView {
+                torrent_index: 0,
+                file_index: 0,
+                name: name.clone(),
+                length: 640 * mib,
+                selected: true,
+            },
+            PendingFileView {
+                torrent_index: 0,
+                file_index: 1,
+                name: "README.txt".to_owned(),
+                length: mib,
+                selected: true,
+            },
+            PendingFileView {
+                torrent_index: 0,
+                file_index: 2,
+                name: "tools/verify.sh".to_owned(),
+                length: 49 * mib,
+                selected: true,
+            },
+        ];
         PendingAddView {
-            names: vec!["debian-13.1.0-amd64-netinst.iso".to_owned()],
-            total_bytes: 690 * 1024 * 1024,
+            names: vec![name],
+            total_bytes: 690 * mib,
+            all_total_bytes: 690 * mib,
             folder: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
             error: None,
+            files,
         }
     }
 
@@ -2623,6 +4803,18 @@ mod tests {
         h.run();
         let actions = take_actions(&mut h);
         assert!(!actions.contains(&UiAction::OpenFileDialog), "{actions:?}");
+
+        h.get_by_label("README.txt").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::TogglePendingFile {
+            torrent_index: 0,
+            file_index: 1,
+            selected: false,
+        }));
+
+        h.get_by_label("Снять все").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::SetPendingAll(false)));
 
         h.get_by_label("Изменить папку назначения").click();
         h.run();
@@ -2644,8 +4836,25 @@ mod tests {
         multi.pending_add = Some(PendingAddView {
             names: vec!["Первый".to_owned(), "Второй".to_owned()],
             total_bytes: 2 * 1024 * 1024 * 1024,
+            all_total_bytes: 2 * 1024 * 1024 * 1024,
             folder: PathBuf::from(r"D:\Downloads"),
             error: Some("Папка недоступна для записи: нет доступа".to_owned()),
+            files: vec![
+                PendingFileView {
+                    torrent_index: 0,
+                    file_index: 0,
+                    name: "Первый/файл.bin".to_owned(),
+                    length: 1024 * 1024 * 1024,
+                    selected: true,
+                },
+                PendingFileView {
+                    torrent_index: 1,
+                    file_index: 0,
+                    name: "Второй/файл.bin".to_owned(),
+                    length: 1024 * 1024 * 1024,
+                    selected: true,
+                },
+            ],
         });
         let mut h = harness(UiState::new(multi, ThemeMode::Light), (1000.0, 680.0));
         h.run();
@@ -2792,6 +5001,47 @@ mod tests {
         h.run();
         h.snapshot("app-add-light");
         results.extend_harness(&mut h);
+
+        let mut settings_draft = SettingsDraft::from_config(&test_config());
+        settings_draft.pause_on_complete = true;
+        settings_draft.stop_ratio = "1.5".to_owned();
+        let mut settings_dark =
+            UiState::new(base_snapshot(vec![downloading_row()]), ThemeMode::Dark);
+        settings_dark.settings = Some(settings_draft.clone());
+        settings_dark.update = UpdateView::Available {
+            version: "0.2.0".to_owned(),
+            size: 21_000_000,
+        };
+        let mut h = harness(settings_dark, (1000.0, 820.0));
+        h.run();
+        h.snapshot("app-settings-dark");
+        results.extend_harness(&mut h);
+
+        let mut settings_light = UiState::new(base_snapshot(Vec::new()), ThemeMode::Light);
+        settings_light.settings = Some(settings_draft);
+        settings_light.update = UpdateView::UpToDate;
+        let mut h = harness(settings_light, (1000.0, 820.0));
+        h.run();
+        h.snapshot("app-settings-light");
+        results.extend_harness(&mut h);
+
+        if let Some(notes) =
+            crate::changelog::release_notes(env!("CARGO_PKG_VERSION"), Language::Russian)
+        {
+            let mut whats_dark = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+            whats_dark.whats_new = Some(notes.clone());
+            let mut h = harness(whats_dark, (1000.0, 680.0));
+            h.run();
+            h.snapshot("app-whats-new-dark");
+            results.extend_harness(&mut h);
+
+            let mut whats_light = UiState::new(base_snapshot(Vec::new()), ThemeMode::Light);
+            whats_light.whats_new = Some(notes);
+            let mut h = harness(whats_light, (1000.0, 680.0));
+            h.run();
+            h.snapshot("app-whats-new-light");
+            results.extend_harness(&mut h);
+        }
         results.unwrap();
     }
 }

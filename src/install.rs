@@ -675,6 +675,129 @@ fn install_app_inner(
     Ok(())
 }
 
+/// Waits for the process that started the updater to exit so its executable
+/// can be replaced. Returns after the timeout even if the process is still up.
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, timeout_ms);
+            CloseHandle(handle);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (pid, timeout_ms);
+}
+
+fn replace_file_with_retry(tmp: &Path, target: &Path, timeout: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remove_ok = match fs::remove_file(target) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if remove_ok && fs::rename(tmp, target).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(BUSY_EXE);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Replaces the running executable (and the uninstall metadata for an
+/// installed copy) with the payload embedded in the downloaded setup file.
+/// Shortcuts and torrent associations stay as the user configured them.
+pub fn update_installed_app(
+    payload: &[u8],
+    target_exe: &Path,
+    app_version: &str,
+    layout: &InstallLayout,
+) -> Result<()> {
+    let install_dir = target_exe
+        .parent()
+        .context("не удалось определить папку обновления")?;
+    validate_writable_dir(install_dir)
+        .with_context(|| format!("папка установки недоступна: {}", install_dir.display()))?;
+    let tmp_exe = target_exe.with_extension("exe.new");
+    {
+        let mut file = File::create(&tmp_exe)
+            .with_context(|| format!("не удалось создать {}", tmp_exe.display()))?;
+        file.write_all(payload)
+            .context("не удалось записать rustload.exe")?;
+        file.flush().context("не удалось записать rustload.exe")?;
+    }
+    if let Err(err) =
+        replace_file_with_retry(&tmp_exe, target_exe, std::time::Duration::from_secs(25))
+    {
+        let _ = fs::remove_file(&tmp_exe);
+        return Err(err);
+    }
+    if !target_exe.is_file() {
+        bail!("антивирус удалил rustload.exe во время обновления");
+    }
+
+    let reg = hkcu();
+    let script_path = install_dir.join("uninstall.ps1");
+    let installed = reg
+        .open_subkey(&layout.uninstall_key)
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("InstallLocation").ok())
+        .is_some_and(|loc| normalized_path(Path::new(&loc)) == normalized_path(install_dir));
+    if installed {
+        fs::write(&script_path, UNINSTALL_SCRIPT).context("не удалось записать uninstall.ps1")?;
+        let exe_str = target_exe.to_string_lossy();
+        let install_str = install_dir.to_string_lossy();
+        set_string(&reg, &layout.uninstall_key, "DisplayVersion", app_version)?;
+        set_string(&reg, &layout.uninstall_key, "InstallLocation", &install_str)?;
+        set_string(
+            &reg,
+            &layout.uninstall_key,
+            "DisplayIcon",
+            &format!("\"{exe_str}\",0"),
+        )?;
+        set_string(
+            &reg,
+            &layout.uninstall_key,
+            "UninstallString",
+            &format!(
+                "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+                script_path.display()
+            ),
+        )?;
+        if let Ok(key) =
+            reg.open_subkey_with_flags(&layout.uninstall_key, winreg::enums::KEY_SET_VALUE)
+        {
+            let estimated_kb = (payload.len() as u64 + UNINSTALL_SCRIPT.len() as u64)
+                .div_ceil(1024)
+                .max(1) as u32;
+            let _ = key.set_value("EstimatedSize", &estimated_kb);
+        }
+        let _ = set_default(&reg, &layout.app_paths_key, &exe_str);
+        let _ = set_string(&reg, &layout.app_paths_key, "Path", &install_str);
+        let application_key = format!("{}\\Applications\\rustload.exe", layout.classes_root);
+        let exe_quoted = format!("\"{exe_str}\" \"%1\"");
+        let _ = set_default(
+            &reg,
+            &format!("{application_key}\\shell\\open\\command"),
+            &exe_quoted,
+        );
+        let _ = set_default(
+            &reg,
+            &format!("{application_key}\\DefaultIcon"),
+            &format!("\"{exe_str}\",0"),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1069,6 +1192,11 @@ mod tests {
         application
             .set_value("FriendlyAppName", &"RustLoad")
             .unwrap();
+        let run_key = format!("{}\\Run", reg.prefix);
+        let (run, _) = hkcu.create_subkey(&run_key).unwrap();
+        run.set_value("RustLoad", &"\"C:\\old\\rustload.exe\"")
+            .unwrap();
+        run.set_value("OtherApp", &"other.exe").unwrap();
 
         let status = std::process::Command::new("powershell.exe")
             .args([
@@ -1091,6 +1219,7 @@ mod tests {
                 "RUSTLOAD_TEST_APP_PATHS",
                 format!(r"HKCU:\{}\AppPaths\rustload.exe", reg.prefix),
             )
+            .env("RUSTLOAD_TEST_RUN_KEY", format!(r"HKCU:\{}", run_key))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1147,6 +1276,76 @@ mod tests {
                 .is_err()
         );
         assert!(hkcu.open_subkey(&app_paths_key).is_err());
+        let run = hkcu.open_subkey(&run_key).unwrap();
+        assert!(run.get_value::<String, _>("RustLoad").is_err());
+        assert_eq!(run.get_value::<String, _>("OtherApp").unwrap(), "other.exe");
+    }
+
+    #[test]
+    fn update_replaces_exe_and_updates_install_registry() {
+        let tmp = TempDir::new("update-installed");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("Programs").join("RustLoad");
+        fs::create_dir_all(&install_dir).unwrap();
+        let target = install_dir.join("rustload.exe");
+        write_file(&target, b"old exe");
+        write_file(&install_dir.join("uninstall.ps1"), b"old script");
+        write_file(&install_dir.join("user-note.txt"), b"keep");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (uninstall, _) = hkcu.create_subkey(&layout.uninstall_key).unwrap();
+        uninstall.set_value("DisplayName", &"RustLoad").unwrap();
+        uninstall.set_value("DisplayVersion", &"0.1.0").unwrap();
+        uninstall
+            .set_value(
+                "InstallLocation",
+                &install_dir.to_string_lossy().to_string(),
+            )
+            .unwrap();
+
+        let payload = b"new exe payload";
+        update_installed_app(payload, &target, "0.2.0", &layout).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert_eq!(
+            fs::read(install_dir.join("uninstall.ps1")).unwrap(),
+            UNINSTALL_SCRIPT.as_bytes()
+        );
+        assert_eq!(
+            fs::read(install_dir.join("user-note.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            hkcu.open_subkey(&layout.uninstall_key)
+                .unwrap()
+                .get_value::<String, _>("DisplayVersion")
+                .unwrap(),
+            "0.2.0"
+        );
+        let app_paths = hkcu.open_subkey(&layout.app_paths_key).unwrap();
+        assert_eq!(
+            app_paths.get_value::<String, _>("").unwrap(),
+            target.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn update_portable_replaces_exe_without_installing_metadata() {
+        let tmp = TempDir::new("update-portable");
+        let reg = TestRegistry::new();
+        let dir = tmp.join("Portable");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("RustLoad.exe");
+        write_file(&target, b"old portable");
+        let layout = reg.layout(&dir, &tmp.join("StartMenu").join("RustLoad.lnk"));
+        update_installed_app(b"new portable", &target, "0.2.0", &layout).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new portable");
+        assert!(!dir.join("uninstall.ps1").exists());
+        assert!(
+            RegKey::predef(HKEY_CURRENT_USER)
+                .open_subkey(&layout.uninstall_key)
+                .is_err()
+        );
     }
 
     #[test]

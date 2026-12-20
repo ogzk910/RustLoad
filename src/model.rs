@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::i18n::Language;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TorrentStatus {
     Connecting,
@@ -113,11 +115,22 @@ pub struct FatalError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingFileView {
+    pub torrent_index: usize,
+    pub file_index: usize,
+    pub name: String,
+    pub length: u64,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAddView {
     pub names: Vec<String>,
     pub total_bytes: u64,
+    pub all_total_bytes: u64,
     pub folder: PathBuf,
     pub error: Option<String>,
+    pub files: Vec<PendingFileView>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,6 +150,7 @@ pub struct EngineSnapshot {
     pub download_dir: PathBuf,
     pub tuning_line: String,
     pub wake_seq: u64,
+    pub lang: Language,
 }
 
 impl Default for EngineSnapshot {
@@ -150,6 +164,7 @@ impl Default for EngineSnapshot {
             download_dir: PathBuf::new(),
             tuning_line: String::new(),
             wake_seq: 0,
+            lang: Language::Russian,
         }
     }
 }
@@ -244,6 +259,7 @@ mod tests {
             download_dir: PathBuf::from("C:/Downloads"),
             tuning_line: "Авторежим · 4 потока · до 80 пиров".to_owned(),
             wake_seq: 0,
+            lang: Language::Russian,
         };
         assert_eq!(snapshot.total_speed_bps(), 150);
         assert!(snapshot.is_active());

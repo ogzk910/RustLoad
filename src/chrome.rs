@@ -4,6 +4,7 @@ use egui::{
 };
 
 use crate::brand;
+use crate::i18n::{Language, pick};
 use crate::icons::{self, Icon};
 use crate::theme::{Palette, ThemeMode};
 
@@ -17,6 +18,7 @@ pub struct TitleBarOptions {
     pub window_controls: bool,
     pub theme_toggle: Option<ThemeMode>,
     pub mode: ThemeMode,
+    pub lang: Language,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,7 +146,7 @@ pub fn draw_title_bar(
             ui,
             close_rect,
             Icon::Close,
-            "Закрыть окно",
+            pick(opts.lang, "Закрыть окно", "Close window"),
             pal,
             true,
             enabled,
@@ -158,9 +160,15 @@ pub fn draw_title_bar(
         controls_left = max_rect.left();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let (max_icon, max_label) = if maximized {
-            (Icon::Restore, "Восстановить окно")
+            (
+                Icon::Restore,
+                pick(opts.lang, "Восстановить окно", "Restore window"),
+            )
         } else {
-            (Icon::Maximize, "Развернуть окно")
+            (
+                Icon::Maximize,
+                pick(opts.lang, "Развернуть окно", "Maximize window"),
+            )
         };
         if caption_button(ui, max_rect, max_icon, max_label, pal, false, enabled) {
             toggle_maximize(&ctx);
@@ -174,7 +182,7 @@ pub fn draw_title_bar(
             ui,
             min_rect,
             Icon::Minimize,
-            "Свернуть окно",
+            pick(opts.lang, "Свернуть окно", "Minimize window"),
             pal,
             false,
             enabled,
@@ -190,7 +198,7 @@ pub fn draw_title_bar(
             ui,
             theme_rect,
             Icon::Close,
-            "Закрыть окно",
+            pick(opts.lang, "Закрыть окно", "Close window"),
             pal,
             true,
             enabled,
@@ -206,7 +214,15 @@ pub fn draw_title_bar(
             ThemeMode::Dark => Icon::Moon,
             ThemeMode::Light => Icon::Sun,
         };
-        if caption_button(ui, toggle_rect, icon, "Сменить тему", pal, false, enabled) {
+        if caption_button(
+            ui,
+            toggle_rect,
+            icon,
+            pick(opts.lang, "Сменить тему", "Change theme"),
+            pal,
+            false,
+            enabled,
+        ) {
             events.theme_clicked = true;
         }
     }

@@ -12,9 +12,10 @@ use tracing_subscriber::EnvFilter;
 
 use rustload::app::RustLoadApp;
 use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
+use rustload::i18n::system_language;
 use rustload::ipc::{forward_with_retry, start_ipc_server};
 use rustload::paths::Paths;
-use rustload::store::{Config, load_config, save_config, system_theme};
+use rustload::store::{BehaviorSettings, Config, SpeedSettings, load_config, system_theme};
 use rustload::tray::Tray;
 use rustload::tuning::{TuningProfile, probe_hardware};
 
@@ -39,6 +40,13 @@ fn torrent_paths_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<PathB
         .filter(|arg| arg.to_ascii_lowercase().ends_with(".torrent"))
         .map(PathBuf::from)
         .collect()
+}
+
+fn whats_new_from_args(args: &[String]) -> Option<String> {
+    let pos = args.iter().position(|arg| arg == "--whats-new")?;
+    args.get(pos + 1)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -75,7 +83,8 @@ fn run() -> Result<()> {
         println!("RustLoad {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let initial_paths: Vec<PathBuf> = torrent_paths_from_args(raw_args)
+    let whats_new = whats_new_from_args(&raw_args);
+    let initial_paths: Vec<PathBuf> = torrent_paths_from_args(raw_args.iter().cloned())
         .into_iter()
         .map(|path| std::path::absolute(&path).unwrap_or(path))
         .collect();
@@ -128,31 +137,51 @@ fn run() -> Result<()> {
     let defaults = Config {
         download_dir: paths.default_download_dir.clone(),
         theme: system_theme(),
+        language: system_language(),
+        speed: SpeedSettings::default(),
+        behavior: BehaviorSettings::default(),
+        window: None,
+        whats_new_seen: None,
     };
     let config_exists = paths.config_file().is_file();
     let config = load_config(&paths.data_dir, defaults);
-    if !config_exists && let Err(err) = save_config(&paths.data_dir, &config) {
-        tracing::warn!(error = %format!("{err:#}"), "failed to save default config");
-    }
+    let first_run = !config_exists;
+    let start_minimized =
+        config.behavior.start_minimized || raw_args.iter().any(|arg| arg == "--minimized");
 
     let icon = egui::IconData {
         rgba: ICON_RGBA.to_vec(),
         width: ICON_SIZE,
         height: ICON_SIZE,
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RustLoad")
+        .with_inner_size([1000.0, 680.0])
+        .with_min_inner_size([760.0, 520.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_icon(Arc::new(icon));
+    if let Some(window) = config.window {
+        if (760.0..=20_000.0).contains(&window.width) && (520.0..=20_000.0).contains(&window.height)
+        {
+            viewport = viewport
+                .with_inner_size([window.width, window.height])
+                .with_position(egui::pos2(window.x, window.y));
+        }
+        if window.maximized {
+            viewport = viewport.with_maximized(true);
+        }
+    }
+    if start_minimized {
+        viewport = viewport.with_visible(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RustLoad")
-            .with_inner_size([1000.0, 680.0])
-            .with_min_inner_size([760.0, 520.0])
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_icon(Arc::new(icon)),
+        viewport,
         ..Default::default()
     };
 
     let data_dir = paths.data_dir.clone();
-    let ui_hidden = Arc::new(AtomicBool::new(false));
+    let ui_hidden = Arc::new(AtomicBool::new(start_minimized));
     let quit_requested = Arc::new(AtomicBool::new(false));
     let result = eframe::run_native(
         "RustLoad",
@@ -171,6 +200,8 @@ fn run() -> Result<()> {
                     data_dir: data_dir.clone(),
                     download_dir,
                     tuning,
+                    speed: config.speed.clone(),
+                    language: config.language,
                 },
                 on_update,
             );
@@ -202,6 +233,9 @@ fn run() -> Result<()> {
                 quit_requested,
                 data_dir.clone(),
                 config,
+                first_run,
+                start_minimized,
+                whats_new,
             )))
         }),
     );
@@ -235,5 +269,17 @@ mod tests {
             ]
         );
         assert!(torrent_paths_from_args(Vec::<String>::new()).is_empty());
+    }
+
+    #[test]
+    fn reads_whats_new_version_argument() {
+        let args = vec![
+            "--whats-new".to_owned(),
+            "0.2.0".to_owned(),
+            "file.torrent".to_owned(),
+        ];
+        assert_eq!(whats_new_from_args(&args).as_deref(), Some("0.2.0"));
+        assert_eq!(whats_new_from_args(&["--whats-new".to_owned()]), None);
+        assert_eq!(whats_new_from_args(&[]), None);
     }
 }

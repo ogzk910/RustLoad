@@ -1,9 +1,17 @@
 use std::path::{Path, PathBuf};
 
+use crate::i18n::Language;
+
 const BYTE_UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
 const SPEED_UNITS: [&str; 5] = ["Б/с", "КБ/с", "МБ/с", "ГБ/с", "ТБ/с"];
+const BYTE_UNITS_EN: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+const SPEED_UNITS_EN: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
 
-fn format_with_units(mut value: f64, units: &[&'static str; 5]) -> (String, &'static str) {
+fn format_with_units(
+    mut value: f64,
+    units: &[&'static str; 5],
+    decimal_sep: char,
+) -> (String, &'static str) {
     let mut idx = 0;
     while value >= 1024.0 && idx < units.len() - 1 {
         value /= 1024.0;
@@ -13,7 +21,7 @@ fn format_with_units(mut value: f64, units: &[&'static str; 5]) -> (String, &'st
         let text = if idx == 0 {
             format!("{}", value.round() as u64)
         } else if value < 99.95 {
-            format!("{value:.1}").replace('.', ",")
+            format!("{value:.1}").replace('.', &decimal_sep.to_string())
         } else {
             format!("{value:.0}")
         };
@@ -28,15 +36,35 @@ fn format_with_units(mut value: f64, units: &[&'static str; 5]) -> (String, &'st
 }
 
 pub fn format_bytes(bytes: u64) -> String {
-    let (number, unit) = format_with_units(bytes as f64, &BYTE_UNITS);
+    format_bytes_lang(bytes, Language::Russian)
+}
+
+pub fn format_bytes_lang(bytes: u64, lang: Language) -> String {
+    let (units, sep) = match lang {
+        Language::Russian => (&BYTE_UNITS, ','),
+        Language::English => (&BYTE_UNITS_EN, '.'),
+    };
+    let (number, unit) = format_with_units(bytes as f64, units, sep);
     format!("{number} {unit}")
 }
 
 pub fn format_speed_parts(bytes_per_sec: u64) -> (String, &'static str) {
+    format_speed_parts_lang(bytes_per_sec, Language::Russian)
+}
+
+pub fn format_speed_parts_lang(bytes_per_sec: u64, lang: Language) -> (String, &'static str) {
+    let units = match lang {
+        Language::Russian => &SPEED_UNITS,
+        Language::English => &SPEED_UNITS_EN,
+    };
     if bytes_per_sec == 0 {
-        return ("0".to_owned(), "КБ/с");
+        return ("0".to_owned(), units[1]);
     }
-    format_with_units(bytes_per_sec as f64, &SPEED_UNITS)
+    let sep = match lang {
+        Language::Russian => ',',
+        Language::English => '.',
+    };
+    format_with_units(bytes_per_sec as f64, units, sep)
 }
 
 pub fn format_speed(bytes_per_sec: u64) -> String {
@@ -44,18 +72,31 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
     format!("{number} {unit}")
 }
 
+pub fn format_speed_lang(bytes_per_sec: u64, lang: Language) -> String {
+    let (number, unit) = format_speed_parts_lang(bytes_per_sec, lang);
+    format!("{number} {unit}")
+}
+
 pub fn format_eta(seconds: u64) -> String {
+    format_eta_lang(seconds, Language::Russian)
+}
+
+pub fn format_eta_lang(seconds: u64, lang: Language) -> String {
+    let (sec, min, hour) = match lang {
+        Language::Russian => (" с", " мин", " ч"),
+        Language::English => (" s", " min", " h"),
+    };
     if seconds < 60 {
-        format!("{seconds} с")
+        format!("{seconds}{sec}")
     } else if seconds < 3600 {
-        format!("{} мин", seconds / 60)
+        format!("{}{min}", seconds / 60)
     } else {
         let hours = seconds / 3600;
         let minutes = (seconds % 3600) / 60;
         if minutes == 0 {
-            format!("{hours} ч")
+            format!("{hours}{hour}")
         } else {
-            format!("{hours} ч {minutes} мин")
+            format!("{hours}{hour} {minutes}{min}")
         }
     }
 }
@@ -89,8 +130,47 @@ pub fn plural_loads(n: usize) -> &'static str {
     plural(n, "загрузка", "загрузки", "загрузок")
 }
 
+pub fn plural_loads_lang(n: usize, lang: Language) -> &'static str {
+    match lang {
+        Language::Russian => plural_loads(n),
+        Language::English => {
+            if n == 1 {
+                "download"
+            } else {
+                "downloads"
+            }
+        }
+    }
+}
+
 pub fn plural_peers(n: usize) -> &'static str {
     plural(n, "пир", "пира", "пиров")
+}
+
+pub fn plural_peers_lang(n: usize, lang: Language) -> &'static str {
+    match lang {
+        Language::Russian => plural_peers(n),
+        Language::English => {
+            if n == 1 {
+                "peer"
+            } else {
+                "peers"
+            }
+        }
+    }
+}
+
+pub fn plural_files_lang(n: usize, lang: Language) -> &'static str {
+    match lang {
+        Language::Russian => plural(n, "файл", "файла", "файлов"),
+        Language::English => {
+            if n == 1 {
+                "file"
+            } else {
+                "files"
+            }
+        }
+    }
 }
 
 fn is_reserved_name(name: &str) -> bool {

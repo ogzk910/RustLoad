@@ -1,5 +1,6 @@
 use crate::engine::EngineHandle;
-use crate::format::format_speed;
+use crate::format::format_speed_lang;
+use crate::i18n::{Language, pick};
 use crate::model::EngineSnapshot;
 
 pub fn tooltip_for_snapshot(snapshot: &EngineSnapshot) -> String {
@@ -10,22 +11,59 @@ pub fn tooltip_for_snapshot(snapshot: &EngineSnapshot) -> String {
         .filter(|t| t.status.is_active())
         .count();
     if speed > 0 {
-        format!("RustLoad · {}", format_speed(speed))
+        format!("RustLoad · {}", format_speed_lang(speed, snapshot.lang))
     } else if active > 0 {
-        "RustLoad · идёт загрузка".to_owned()
+        match snapshot.lang {
+            Language::Russian => "RustLoad · идёт загрузка".to_owned(),
+            Language::English => "RustLoad · downloading".to_owned(),
+        }
     } else {
-        "RustLoad · нет активных загрузок".to_owned()
+        match snapshot.lang {
+            Language::Russian => "RustLoad · нет активных загрузок".to_owned(),
+            Language::English => "RustLoad · no active downloads".to_owned(),
+        }
+    }
+}
+
+fn completion_balloon(lang: Language, names: &[String]) -> (String, String) {
+    if names.len() == 1 {
+        let name = &names[0];
+        match lang {
+            Language::Russian => (
+                "Загрузка завершена".to_owned(),
+                format!("Загрузка «{name}» завершена"),
+            ),
+            Language::English => (
+                "Download complete".to_owned(),
+                format!("{name} has finished downloading"),
+            ),
+        }
+    } else {
+        let shown: Vec<String> = names.iter().take(3).cloned().collect();
+        let mut list = shown.join(", ");
+        if names.len() > 3 {
+            match lang {
+                Language::Russian => list.push_str(&format!(" и ещё {}", names.len() - 3)),
+                Language::English => list.push_str(&format!(" and {} more", names.len() - 3)),
+            }
+        }
+        match lang {
+            Language::Russian => ("Загрузки завершены".to_owned(), format!("Готово: {list}")),
+            Language::English => ("Downloads complete".to_owned(), format!("Finished: {list}")),
+        }
     }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
+    use crate::model::TorrentStatus;
     use eframe::egui::{self, ViewportCommand};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -72,6 +110,7 @@ mod imp {
         balloon: Mutex<Option<(String, String)>>,
         last_tip: Mutex<String>,
         last_wake: Mutex<u64>,
+        completed: Mutex<HashMap<String, bool>>,
     }
 
     impl TrayShared {
@@ -93,9 +132,40 @@ mod imp {
         }
 
         fn refresh_tooltip(&self, hwnd: HWND) {
-            let (wake_seq, tip) = self
-                .engine
-                .observe(|snapshot| (snapshot.wake_seq, tooltip_for_snapshot(snapshot)));
+            let (wake_seq, tip, lang, newly_done) = self.engine.observe(|snapshot| {
+                let mut newly = Vec::new();
+                {
+                    let mut map = self.completed.lock().unwrap();
+                    for view in &snapshot.torrents {
+                        let done = view.status == TorrentStatus::Completed;
+                        match map.get(&view.info_hash).copied() {
+                            Some(false) if done => newly.push(view.name.clone()),
+                            None if done => newly.push(view.name.clone()),
+                            _ => {}
+                        }
+                        map.insert(view.info_hash.clone(), done);
+                    }
+                    let known: std::collections::HashSet<&str> = snapshot
+                        .torrents
+                        .iter()
+                        .map(|view| view.info_hash.as_str())
+                        .collect();
+                    map.retain(|hash, _| known.contains(hash.as_str()));
+                }
+                (
+                    snapshot.wake_seq,
+                    tooltip_for_snapshot(snapshot),
+                    snapshot.lang,
+                    newly,
+                )
+            });
+            if !newly_done.is_empty()
+                && let Ok(mut slot) = self.balloon.lock()
+            {
+                *slot = Some(completion_balloon(lang, &newly_done));
+                drop(slot);
+                self.show_balloon(hwnd);
+            }
             {
                 let mut wake = self.last_wake.lock().unwrap();
                 if self.ui_hidden.load(Ordering::Relaxed) && wake_seq != *wake {
@@ -147,8 +217,9 @@ mod imp {
             if menu.is_null() {
                 return;
             }
-            let open = wide("Открыть RustLoad");
-            let exit = wide("Выход");
+            let lang = shared.engine.observe(|snapshot| snapshot.lang);
+            let open = wide(pick(lang, "Открыть RustLoad", "Open RustLoad"));
+            let exit = wide(pick(lang, "Выход", "Exit"));
             AppendMenuW(menu, MF_STRING | MF_DEFAULT, CMD_SHOW, open.as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
             let mut point = POINT { x: 0, y: 0 };
@@ -330,7 +401,18 @@ mod imp {
             ui_hidden: Arc<AtomicBool>,
             quit_requested: Arc<AtomicBool>,
         ) -> Option<Self> {
-            let initial_wake = engine.snapshot().wake_seq;
+            let initial = engine.snapshot();
+            let initial_wake = initial.wake_seq;
+            let completed = initial
+                .torrents
+                .iter()
+                .map(|view| {
+                    (
+                        view.info_hash.clone(),
+                        view.status == TorrentStatus::Completed,
+                    )
+                })
+                .collect();
             let shared = Arc::new(TrayShared {
                 ctx,
                 engine,
@@ -339,6 +421,7 @@ mod imp {
                 balloon: Mutex::new(None),
                 last_tip: Mutex::new(String::new()),
                 last_wake: Mutex::new(initial_wake),
+                completed: Mutex::new(completed),
             });
             let (tx, rx) = mpsc::sync_channel::<Option<isize>>(1);
             let thread_shared = shared.clone();
@@ -470,6 +553,7 @@ mod tests {
             download_dir: PathBuf::new(),
             tuning_line: String::new(),
             wake_seq: 0,
+            lang: Language::Russian,
         };
         assert_eq!(tooltip_for_snapshot(&snapshot), "RustLoad · 2,0 МБ/с");
 

@@ -151,6 +151,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             window_controls: false,
             theme_toggle: Some(state.theme),
             mode: state.theme,
+            lang: crate::i18n::Language::Russian,
         },
     );
     if chrome_events.theme_clicked {
