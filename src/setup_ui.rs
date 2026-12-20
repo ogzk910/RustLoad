@@ -515,6 +515,23 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_toggles_checkbox_and_activates_button() {
+        let mut h = harness(choose_state());
+        h.run();
+        h.get_by_label("Открывать .torrent в RustLoad").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert!(!h.state().setup.associate);
+
+        h.get_by_label("Установить").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(take_actions(&mut h), vec![SetupAction::StartInstall]);
+    }
+
+    #[test]
     fn installing_screen_shows_step_and_percent() {
         let steps = [
             (InstallStep::Files, "Копируем файлы"),

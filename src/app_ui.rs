@@ -1521,6 +1521,66 @@ mod tests {
         std::mem::take(&mut harness.state_mut().actions)
     }
 
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn keyboard_and_drop_actions() {
+        let mut h = harness(
+            UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark),
+            (1000.0, 680.0),
+        );
+        h.run();
+
+        h.get_by_label("Открыть .torrent").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::OpenFileDialog));
+
+        h.get_by_label("Открыть .torrent").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::OpenFileDialog));
+
+        let path = PathBuf::from(r"C:\Downloads\dropped.torrent");
+        h.input_mut()
+            .dropped_files
+            .push(std::sync::Arc::new(TestDroppedFile(path.clone())));
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::OpenTorrentPaths(vec![path])));
+    }
+
+    #[test]
+    fn minimum_window_size_keeps_actions_available() {
+        let mut h = harness(
+            UiState::new(base_snapshot(sample_rows()), ThemeMode::Dark),
+            (760.0, 520.0),
+        );
+        h.run();
+        h.get_by_label("Открыть .torrent");
+        h.get_by_label("Сменить тему");
+        h.get_by_label("Сохранять в: Downloads\\RustLoad");
+        h.query_all_by_label("Убрать загрузку").next().unwrap();
+        h.query_all_by_label("Убрать загрузку")
+            .next()
+            .unwrap()
+            .click();
+        h.run();
+        h.get_by_label("Убрать загрузку?");
+    }
+
     fn base_snapshot(torrents: Vec<TorrentView>) -> EngineSnapshot {
         EngineSnapshot {
             load: LoadState::Ready,
