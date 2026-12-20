@@ -132,6 +132,7 @@ pub struct RustLoadApp {
     tray: Option<Tray>,
     ui_hidden: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
+    dark_theme: Arc<AtomicBool>,
     background_hidden: bool,
     ui: UiState,
     data_dir: PathBuf,
@@ -158,6 +159,7 @@ impl RustLoadApp {
         tray: Option<Tray>,
         ui_hidden: Arc<AtomicBool>,
         quit_requested: Arc<AtomicBool>,
+        dark_theme: Arc<AtomicBool>,
         data_dir: PathBuf,
         config: Config,
         first_run: bool,
@@ -199,6 +201,7 @@ impl RustLoadApp {
             tray,
             ui_hidden,
             quit_requested,
+            dark_theme,
             background_hidden: false,
             ui,
             data_dir,
@@ -508,6 +511,7 @@ impl RustLoadApp {
             pause_on_complete: draft.pause_on_complete,
         };
         self.config.language = draft.language;
+        self.config.theme = choice_from_theme(draft.theme);
         self.config.speed = speed.clone();
         self.config.behavior = BehaviorSettings {
             start_with_windows: draft.start_with_windows,
@@ -524,7 +528,10 @@ impl RustLoadApp {
         }
         self.ui.settings = None;
         self.ui.lang = draft.language;
+        self.ui.theme = draft.theme;
         self.ui.snapshot.lang = draft.language;
+        self.dark_theme
+            .store(draft.theme == ThemeMode::Dark, Ordering::Relaxed);
         self.handle.send(EngineCommand::UpdateSettings {
             speed,
             language: draft.language,
@@ -646,11 +653,6 @@ impl RustLoadApp {
                 if self.ui.snapshot.banner.is_some() {
                     self.handle.send(EngineCommand::DismissBanner);
                 }
-            }
-            UiAction::ToggleTheme => {
-                self.ui.theme = self.ui.theme.toggled();
-                self.config.theme = choice_from_theme(self.ui.theme);
-                self.save_config_now();
             }
             UiAction::RetryStartup => self.handle.send(EngineCommand::RetryStartup),
             UiAction::OpenSupport => open_url(SUPPORT_URL),

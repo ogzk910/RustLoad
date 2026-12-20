@@ -9,10 +9,12 @@ First public release.
 ### Added
 
 - Native BitTorrent client for Windows built with Rust (`eframe`/`egui` and `librqbit`).
-- Settings button with a window in the app style: language, start with Windows (off by default), start minimized to tray, download and upload limits, stop seeding after ratio, pause after completion, and update checks.
+- Settings button with a gear icon and a window in the app style: language, appearance theme, start with Windows (off by default), start minimized to tray, download and upload limits, stop seeding after ratio, pause after completion, and update checks. The theme toggle moved from the toolbar into Settings.
 - File selection inside the torrent right in the Where to save? window: per-file checkboxes, Select all and Select none, recalculated total size, Download disabled when nothing is selected, and the choice is kept across restarts.
 - Pause all or Resume all button in the speed console when there is more than one download.
 - Tray notification when a download completes and overall progress on the app taskbar button.
+- RustLoad icon in the system tray and a custom right-click menu in the app style: rounded corners, shadow, current download speed on top, then Pause downloads or Resume downloads, Open app, and Exit.
+- The toolbar keeps the white Open .torrent button on the right; the save path and the settings gear moved to the left group.
 - Automatic updates from GitHub: when a new version is out, an Update button with a hover animation appears, the installer is downloaded and SHA-256 verified, files are replaced silently, uninstall metadata is refreshed, and RustLoad restarts itself.
 - After an update, a one-time What's new window explains the changes in the new version.
 - Russian and English interface: the language follows Windows, a language chooser appears on first launch, and it can be changed later in Settings. Windows, statuses, errors, tray menu, notifications, and the chart are translated.

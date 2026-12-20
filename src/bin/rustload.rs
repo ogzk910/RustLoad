@@ -183,6 +183,10 @@ fn run() -> Result<()> {
     let data_dir = paths.data_dir.clone();
     let ui_hidden = Arc::new(AtomicBool::new(start_minimized));
     let quit_requested = Arc::new(AtomicBool::new(false));
+    let dark_theme = Arc::new(AtomicBool::new(matches!(
+        config.theme,
+        rustload::store::ThemeChoice::Dark
+    )));
     let result = eframe::run_native(
         "RustLoad",
         options,
@@ -220,6 +224,7 @@ fn run() -> Result<()> {
                 handle.clone(),
                 ui_hidden.clone(),
                 quit_requested.clone(),
+                dark_theme.clone(),
             );
             if tray.is_none() {
                 tracing::warn!("tray icon unavailable; close will exit normally");
@@ -231,6 +236,7 @@ fn run() -> Result<()> {
                 tray,
                 ui_hidden,
                 quit_requested,
+                dark_theme,
                 data_dir.clone(),
                 config,
                 first_run,

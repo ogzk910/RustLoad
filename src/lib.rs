@@ -24,5 +24,7 @@ pub(crate) static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 pub(crate) mod test_support;
 pub mod theme;
 pub mod tray;
+#[cfg(windows)]
+pub mod tray_menu;
 pub mod tuning;
 pub mod update;

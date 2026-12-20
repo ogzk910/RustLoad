@@ -257,19 +257,29 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             paint_path(painter, &m, &pts, width, color);
         }
         Icon::Settings => {
-            for (a, b) in [
-                ((21.0, 4.0), (14.0, 4.0)),
-                ((10.0, 4.0), (3.0, 4.0)),
-                ((21.0, 12.0), (12.0, 12.0)),
-                ((8.0, 12.0), (3.0, 12.0)),
-                ((21.0, 20.0), (16.0, 20.0)),
-                ((12.0, 20.0), (3.0, 20.0)),
-                ((14.0, 2.0), (14.0, 6.0)),
-                ((8.0, 10.0), (8.0, 14.0)),
-                ((16.0, 18.0), (16.0, 22.0)),
-            ] {
-                paint_line(painter, &m, a, b, width, color);
+            // Eight-tooth gear with a round center hole, drawn as one closed
+            // outline so the stroke stays even at 16px.
+            let mut gear = Vec::with_capacity(129);
+            let tau = std::f32::consts::TAU;
+            for i in 0..128 {
+                let angle = tau * i as f32 / 128.0;
+                let phase = (angle * 8.0 / tau).fract();
+                let d = (phase - 0.5).abs();
+                let radius = if d <= 0.16 {
+                    9.1
+                } else if d < 0.24 {
+                    9.1 - (d - 0.16) / 0.08 * (9.1 - 6.7)
+                } else {
+                    6.7
+                };
+                gear.push(pos2(
+                    12.0 + angle.cos() * radius,
+                    12.0 + angle.sin() * radius,
+                ));
             }
+            gear.push(gear[0]);
+            paint_path(painter, &m, &gear, width, color);
+            painter.circle_stroke(m(12.0, 12.0), 2.6 * unit - width / 2.0, stroke);
         }
     }
 }

@@ -60,7 +60,6 @@ pub enum UiAction {
     SetPendingAll(bool),
     CloseModal,
     DismissBanner,
-    ToggleTheme,
     RetryStartup,
     ChooseFolderForFatal,
     OpenSupport,
@@ -100,6 +99,7 @@ pub enum UpdateView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsDraft {
     pub language: Language,
+    pub theme: ThemeMode,
     pub start_with_windows: bool,
     pub start_minimized: bool,
     pub download_limit: String,
@@ -132,6 +132,10 @@ impl SettingsDraft {
     pub fn from_config(config: &Config) -> Self {
         Self {
             language: config.language,
+            theme: match config.theme {
+                crate::store::ThemeChoice::Dark => ThemeMode::Dark,
+                crate::store::ThemeChoice::Light => ThemeMode::Light,
+            },
             start_with_windows: config.behavior.start_with_windows,
             start_minimized: config.behavior.start_minimized,
             download_limit: format_limit_input(config.speed.download_limit_kbps),
@@ -1051,12 +1055,7 @@ fn draw_shell(
     let toolbar_bottom = toolbar_top + TOOLBAR_H;
     let header_center_y = toolbar_top + TOOLBAR_H / 2.0;
     let normal = state.snapshot.fatal.is_none() && state.snapshot.load == LoadState::Ready;
-    let theme_icon = match state.theme {
-        ThemeMode::Dark => Icon::Moon,
-        ThemeMode::Light => Icon::Sun,
-    };
     let settings_label = pick(lang, "Настройки", "Settings");
-    let theme_label = pick(lang, "Сменить тему", "Change theme");
 
     if normal {
         let open_label = pick(lang, "Открыть .torrent", "Open .torrent");
@@ -1065,7 +1064,7 @@ fn draw_shell(
             pos2(right - open_w, header_center_y - 22.0),
             vec2(open_w, 44.0),
         );
-        let mut cursor = open_rect.left() - 10.0;
+        let mut right_cursor = open_rect.left() - 10.0;
 
         let update_spec: Option<(String, bool, String)> = match &state.update {
             UpdateView::Available { version, .. } => Some((
@@ -1111,48 +1110,34 @@ fn draw_shell(
         };
         if let Some((label, actionable, tooltip)) = update_spec {
             let w = update_button_width(ui, &label);
-            let rect = Rect::from_min_size(pos2(cursor - w, header_center_y - 22.0), vec2(w, 44.0));
+            let rect = Rect::from_min_size(
+                pos2(right_cursor - w, header_center_y - 22.0),
+                vec2(w, 44.0),
+            );
             if update_button(ui, rect, &label, actionable, &tooltip, pal) {
                 actions.push(UiAction::StartUpdate);
             }
-            cursor = rect.left() - 10.0;
+            right_cursor = rect.left() - 10.0;
         }
 
-        let settings_rect = Rect::from_min_size(
-            pos2(cursor - 40.0, header_center_y - 20.0),
-            vec2(40.0, 40.0),
-        );
-        cursor = settings_rect.left() - 10.0;
-        let theme_rect = Rect::from_min_size(
-            pos2(cursor - 40.0, header_center_y - 20.0),
-            vec2(40.0, 40.0),
-        );
-        cursor = theme_rect.left() - 10.0;
-
-        let folder_right = cursor;
-        let avail = folder_right - left;
-        let folder_w = avail.min(340.0);
+        // Left group: destination folder and settings.
+        let left_avail = right_cursor - left;
+        let folder_w = (left_avail - 50.0).min(340.0);
+        let mut settings_left = left;
         if folder_w >= 140.0 {
-            let folder_rect = Rect::from_min_size(
-                pos2(folder_right - folder_w, header_center_y - 22.0),
-                vec2(folder_w, 44.0),
-            );
+            let folder_rect =
+                Rect::from_min_size(pos2(left, header_center_y - 22.0), vec2(folder_w, 44.0));
             let full = state.snapshot.download_dir.display().to_string();
             let short = short_path(&state.snapshot.download_dir);
             if folder_button(ui, folder_rect, &short, &full, pal, lang) {
                 actions.push(UiAction::ChooseFolder);
             }
+            settings_left = folder_rect.right() + 10.0;
         }
-        if icon_button(
-            ui,
-            theme_rect,
-            theme_icon,
-            theme_label,
-            pal.text_secondary,
-            pal,
-        ) {
-            actions.push(UiAction::ToggleTheme);
-        }
+        let settings_rect = Rect::from_min_size(
+            pos2(settings_left, header_center_y - 20.0),
+            vec2(40.0, 40.0),
+        );
         if icon_button(
             ui,
             settings_rect,
@@ -1169,20 +1154,6 @@ fn draw_shell(
     } else {
         let settings_rect =
             Rect::from_min_size(pos2(right - 40.0, header_center_y - 20.0), vec2(40.0, 40.0));
-        let theme_rect = Rect::from_min_size(
-            pos2(settings_rect.left() - 10.0 - 40.0, header_center_y - 20.0),
-            vec2(40.0, 40.0),
-        );
-        if icon_button(
-            ui,
-            theme_rect,
-            theme_icon,
-            theme_label,
-            pal.text_secondary,
-            pal,
-        ) {
-            actions.push(UiAction::ToggleTheme);
-        }
         if icon_button(
             ui,
             settings_rect,
@@ -1737,6 +1708,22 @@ fn draw_speed_console(
     draw_sparkline(ui.painter(), chart_rect, history, pal, smooth_chart);
 }
 
+/// Keeps scrollbars visible when needed but styled from the neutral palette
+/// instead of the bright default widget text color.
+fn style_scrollbar(ui: &mut Ui, pal: &Palette) {
+    let visuals = ui.visuals_mut();
+    visuals.extreme_bg_color = Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_fill = blend(pal.rail_track, pal.text_muted, 0.55);
+    visuals.widgets.hovered.bg_fill = pal.text_muted;
+    visuals.widgets.active.bg_fill = pal.text_secondary;
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.foreground_color = false;
+    scroll.floating = false;
+    scroll.bar_width = 6.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 0.0;
+}
+
 fn painter_text_node(
     ui: &mut Ui,
     rect: Rect,
@@ -1792,6 +1779,7 @@ fn draw_list(
         content.max,
     );
     ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
+        style_scrollbar(ui, pal);
         egui::ScrollArea::vertical()
             .id_salt("torrent-list")
             .auto_shrink([false, false])
@@ -2684,6 +2672,7 @@ fn draw_add_modal(
             );
             let mut focus_ids: Vec<Id> = vec![toggle_id];
             ui.scope_builder(UiBuilder::new().max_rect(list_rect), |ui| {
+                style_scrollbar(ui, pal);
                 egui::ScrollArea::vertical()
                     .id_salt("pending-files")
                     .auto_shrink([false, false])
@@ -3218,6 +3207,7 @@ fn draw_whats_new_modal(
                 pos2(inner.right(), btn_y - 16.0),
             );
             ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
+                style_scrollbar(ui, pal);
                 egui::ScrollArea::vertical()
                     .id_salt("whats-new-scroll")
                     .auto_shrink([false, false])
@@ -3398,9 +3388,13 @@ fn settings_checkbox(
     let mut response = ui.interact(rect, id, Sense::click());
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_rect = Rect::from_min_max(
+        pos2(rect.left() - 10.0, rect.top() + 3.0),
+        pos2(rect.right() + 10.0, rect.bottom() - 3.0),
+    );
     if hovered || pressed {
         ui.painter().rect_filled(
-            rect.expand2(vec2(8.0, 0.0)),
+            hover_rect,
             CornerRadius::same(10),
             if pressed {
                 pal.surface_hover
@@ -3411,14 +3405,14 @@ fn settings_checkbox(
     }
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
-            rect.expand2(vec2(8.0, 0.0)).shrink(1.0),
+            hover_rect,
             CornerRadius::same(10),
             Stroke::new(2.0, pal.accent),
             StrokeKind::Inside,
         );
     }
     let box_rect =
-        Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), vec2(20.0, 20.0));
+        Rect::from_center_size(pos2(rect.right() - 10.0, rect.center().y), vec2(20.0, 20.0));
     if selected {
         ui.painter()
             .rect_filled(box_rect, CornerRadius::same(6), pal.accent);
@@ -3444,16 +3438,15 @@ fn settings_checkbox(
             StrokeKind::Inside,
         );
     }
-    let text_left = rect.left() + 40.0;
     ui.painter().text(
-        pos2(text_left, rect.top() + 15.0),
+        pos2(rect.left(), rect.top() + 20.0),
         Align2::LEFT_CENTER,
         title,
         theme::font(FontWeight::Medium, 14.0),
         pal.text,
     );
     ui.painter().text(
-        pos2(text_left, rect.top() + 36.0),
+        pos2(rect.left(), rect.top() + 40.0),
         Align2::LEFT_CENTER,
         hint,
         theme::font(FontWeight::Regular, 12.0),
@@ -3504,7 +3497,7 @@ fn settings_input(
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let text_rect = rect.shrink2(vec2(12.0, 8.0));
+    let text_rect = rect.shrink2(vec2(12.0, 6.0));
     let text_rect = Rect::from_center_size(text_rect.center(), vec2(text_rect.width(), 24.0));
     let response = ui.put(
         text_rect,
@@ -3523,13 +3516,13 @@ fn settings_input(
 }
 
 fn settings_section_title(ui: &mut Ui, width: f32, title: &str, pal: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
     ui.painter().text(
-        pos2(rect.left(), rect.bottom() - 12.0),
+        pos2(rect.left(), rect.center().y + 2.0),
         Align2::LEFT_CENTER,
         title,
-        theme::font(FontWeight::Regular, 13.0),
-        pal.text_muted,
+        theme::font(FontWeight::Medium, 13.0),
+        pal.text_secondary,
     );
 }
 
@@ -3543,7 +3536,7 @@ fn draw_settings_modal(
     actions: &mut Vec<UiAction>,
 ) {
     let card_w = 720.0_f32.min(area.width() - 48.0);
-    let card_h = (area.height() - 24.0).clamp(360.0, 820.0);
+    let card_h = (area.height() - 24.0).clamp(360.0, 880.0);
     let card_rect = Rect::from_min_size(
         pos2(
             (area.center().x - card_w / 2.0).round(),
@@ -3615,14 +3608,20 @@ fn draw_settings_modal(
             let mut focus_ids: Vec<Id> = Vec::new();
 
             ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
+                style_scrollbar(ui, pal);
                 egui::ScrollArea::vertical()
                     .id_salt("settings-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        let width = scroll_rect.width();
-                        let row_h = 64.0;
-                        let check_h = 56.0;
+                        let width = ui.available_width();
+                        let row_h = 60.0;
+                        let seg_w = 104.0;
+                        let seg_h = 36.0;
+                        let seg_gap = 6.0;
+                        let seg_total = seg_w * 2.0 + seg_gap;
+                        let field_w = 168.0;
+                        let field_h = 36.0;
                         let divider = |ui: &mut Ui, rect: Rect| {
                             ui.painter().line_segment(
                                 [
@@ -3634,14 +3633,14 @@ fn draw_settings_modal(
                         };
                         let setting_text = |ui: &mut Ui, rect: Rect, title: &str, hint: &str| {
                             ui.painter().text(
-                                pos2(rect.left(), rect.top() + 17.0),
+                                pos2(rect.left(), rect.top() + 20.0),
                                 Align2::LEFT_CENTER,
                                 title,
                                 theme::font(FontWeight::Medium, 14.0),
                                 pal.text,
                             );
                             ui.painter().text(
-                                pos2(rect.left(), rect.top() + 39.0),
+                                pos2(rect.left(), rect.top() + 40.0),
                                 Align2::LEFT_CENTER,
                                 hint,
                                 theme::font(FontWeight::Regular, 12.0),
@@ -3663,17 +3662,12 @@ fn draw_settings_modal(
                                 "Language of the interface and notifications",
                             ),
                         );
-                        let seg_w = 104.0;
-                        let seg_h = 36.0;
                         let ru_rect = Rect::from_min_size(
-                            pos2(
-                                row.right() - seg_w * 2.0 - 6.0,
-                                row.center().y - seg_h / 2.0,
-                            ),
+                            pos2(row.right() - seg_total, row.center().y - seg_h / 2.0),
                             vec2(seg_w, seg_h),
                         );
                         let en_rect = Rect::from_min_size(
-                            pos2(ru_rect.right() + 6.0, ru_rect.top()),
+                            pos2(ru_rect.right() + seg_gap, ru_rect.top()),
                             vec2(seg_w, seg_h),
                         );
                         focus_ids.push(segmented_option_id(ui, ru_rect, "Русский"));
@@ -3698,7 +3692,52 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        // Theme.
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "Тема", "Theme"),
+                            pick(
+                                lang,
+                                "Тёмное или светлое оформление приложения",
+                                "Dark or light appearance of the app",
+                            ),
+                        );
+                        let dark_label = pick(lang, "Тёмная", "Dark");
+                        let light_label = pick(lang, "Светлая", "Light");
+                        let dark_rect = Rect::from_min_size(
+                            pos2(row.right() - seg_total, row.center().y - seg_h / 2.0),
+                            vec2(seg_w, seg_h),
+                        );
+                        let light_rect = Rect::from_min_size(
+                            pos2(dark_rect.right() + seg_gap, dark_rect.top()),
+                            vec2(seg_w, seg_h),
+                        );
+                        focus_ids.push(segmented_option_id(ui, dark_rect, dark_label));
+                        focus_ids.push(segmented_option_id(ui, light_rect, light_label));
+                        if segmented_option(
+                            ui,
+                            dark_rect,
+                            dark_label,
+                            draft.theme == ThemeMode::Dark,
+                            pal,
+                        ) {
+                            draft.theme = ThemeMode::Dark;
+                        }
+                        if segmented_option(
+                            ui,
+                            light_rect,
+                            light_label,
+                            draft.theme == ThemeMode::Light,
+                            pal,
+                        ) {
+                            draft.theme = ThemeMode::Light;
+                        }
+                        divider(ui, row);
+
+                        // Start with Windows.
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         let title = pick(lang, "Запускать вместе с Windows", "Start with Windows");
                         let hint = pick(
                             lang,
@@ -3719,7 +3758,8 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        // Start minimized.
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         let title = pick(
                             lang,
                             "Запускать свёрнутым в трей",
@@ -3744,7 +3784,7 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        ui.add_space(18.0);
+                        ui.add_space(16.0);
                         settings_section_title(
                             ui,
                             width,
@@ -3752,8 +3792,6 @@ fn draw_settings_modal(
                             pal,
                         );
 
-                        let field_w = 168.0;
-                        let field_h = 40.0;
                         let limit_hint = pick(
                             lang,
                             "КБ/с. Пусто или 0: без ограничения",
@@ -3846,7 +3884,7 @@ fn draw_settings_modal(
                         );
                         divider(ui, row);
 
-                        let (row, _) = ui.allocate_exact_size(vec2(width, check_h), Sense::hover());
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         let title = pick(
                             lang,
                             "Ставить на паузу после завершения",
@@ -3854,8 +3892,8 @@ fn draw_settings_modal(
                         );
                         let hint = pick(
                             lang,
-                            "Загрузка остановится сразу после завершения",
-                            "The download stops as soon as it completes",
+                            "Останавливать раздачу сразу после завершения загрузки",
+                            "Stop seeding right after the download finishes",
                         );
                         focus_ids.push(settings_checkbox_id(ui, row, "pause_on_complete"));
                         if settings_checkbox(
@@ -3871,12 +3909,10 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        ui.add_space(18.0);
+                        ui.add_space(16.0);
                         settings_section_title(ui, width, pick(lang, "Обновления", "Updates"), pal);
 
-                        let update_row_h = 72.0;
-                        let (row, _) =
-                            ui.allocate_exact_size(vec2(width, update_row_h), Sense::hover());
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         let (status, status_color) = update_status_text(update, lang, pal);
                         let btn_label = update_button_label(update, lang);
                         let busy = matches!(
@@ -3892,20 +3928,20 @@ fn draw_settings_modal(
                             button_width(ui, &btn_label, ButtonKind::Secondary)
                         };
                         let btn_rect = Rect::from_min_size(
-                            pos2(row.right() - btn_w, row.center().y - 20.0),
-                            vec2(btn_w, 40.0),
+                            pos2(row.right() - btn_w, row.center().y - 18.0),
+                            vec2(btn_w, 36.0),
                         );
                         let text_right = btn_rect.left() - 16.0;
                         ui.painter().text(
-                            pos2(row.left(), row.top() + 22.0),
+                            pos2(row.left(), row.top() + 20.0),
                             Align2::LEFT_CENTER,
                             format!("RustLoad {}", env!("CARGO_PKG_VERSION")),
                             theme::font(FontWeight::Medium, 14.0),
                             pal.text,
                         );
                         let status_rect = Rect::from_min_max(
-                            pos2(row.left(), row.top() + 36.0),
-                            pos2(text_right, row.top() + 58.0),
+                            pos2(row.left(), row.top() + 30.0),
+                            pos2(text_right, row.top() + 50.0),
                         );
                         text_node(
                             ui,
@@ -4173,7 +4209,7 @@ mod tests {
         );
         h.run();
         h.get_by_label("Открыть .torrent");
-        h.get_by_label("Сменить тему");
+        h.get_by_label("Настройки");
         h.get_by_label("Сохранять в: Downloads\\RustLoad");
         h.query_all_by_label("Убрать загрузку").next().unwrap();
         h.query_all_by_label("Убрать загрузку")
@@ -4411,10 +4447,6 @@ mod tests {
             "{actions:?}"
         );
 
-        h.get_by_label("Сменить тему").click();
-        h.run();
-        assert!(take_actions(&mut h).contains(&UiAction::ToggleTheme));
-
         h.query_all_by_label("Убрать загрузку")
             .next()
             .unwrap()
@@ -4519,6 +4551,8 @@ mod tests {
         h.run();
         h.get_by_role_and_label(Role::Label, "Настройки");
         h.get_by_label("Русский");
+        h.get_by_label("Тёмная");
+        h.get_by_label("Светлая");
         h.get_by_label("Запускать вместе с Windows");
         h.get_by_label("Запускать свёрнутым в трей");
         h.get_by_label("Ставить на паузу после завершения");
@@ -4531,6 +4565,12 @@ mod tests {
         assert_eq!(
             h.state().ui.settings.as_ref().unwrap().language,
             Language::English
+        );
+        h.get_by_label("Светлая").click();
+        h.run();
+        assert_eq!(
+            h.state().ui.settings.as_ref().unwrap().theme,
+            ThemeMode::Light
         );
         h.get_by_label("Запускать вместе с Windows").click();
         h.run();
@@ -4551,6 +4591,7 @@ mod tests {
             })
             .expect("SaveSettings action");
         assert_eq!(saved.language, Language::English);
+        assert_eq!(saved.theme, ThemeMode::Light);
         assert!(saved.start_with_windows);
         assert_eq!(saved.download_limit, "2048");
         assert_eq!(saved.stop_ratio, "1.5");
@@ -4743,7 +4784,6 @@ mod tests {
         h.run();
         h.get_by_label("Open .torrent");
         h.get_by_label("Settings");
-        h.get_by_label("Change theme");
         h.get_by_label("Save to: Downloads\\RustLoad");
         assert_eq!(h.query_all_by_label("24.8").count(), 2);
         assert_eq!(h.query_all_by_label("MB/s").count(), 2);
@@ -4877,10 +4917,6 @@ mod tests {
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::DismissBanner));
 
-        h.get_by_label("Сменить тему").click();
-        h.run();
-        assert!(take_actions(&mut h).contains(&UiAction::ToggleTheme));
-
         let mut fatal = base_snapshot(vec![downloading_row()]);
         fatal.fatal = Some(FatalError {
             title: "Папка загрузок недоступна".to_owned(),
@@ -5012,7 +5048,7 @@ mod tests {
             version: "0.2.0".to_owned(),
             size: 21_000_000,
         };
-        let mut h = harness(settings_dark, (1000.0, 820.0));
+        let mut h = harness(settings_dark, (1000.0, 900.0));
         h.run();
         h.snapshot("app-settings-dark");
         results.extend_harness(&mut h);
@@ -5020,7 +5056,7 @@ mod tests {
         let mut settings_light = UiState::new(base_snapshot(Vec::new()), ThemeMode::Light);
         settings_light.settings = Some(settings_draft);
         settings_light.update = UpdateView::UpToDate;
-        let mut h = harness(settings_light, (1000.0, 820.0));
+        let mut h = harness(settings_light, (1000.0, 900.0));
         h.run();
         h.snapshot("app-settings-light");
         results.extend_harness(&mut h);
