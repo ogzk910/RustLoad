@@ -278,6 +278,7 @@ struct Engine {
     load: LoadState,
     wake_seq: u64,
     ui_hidden: bool,
+    wants_session: bool,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 }
@@ -289,7 +290,8 @@ fn tick_delay(has_session: bool, active: bool, ui_hidden: bool) -> Duration {
     } else if ui_hidden {
         Duration::from_millis(1000)
     } else {
-        Duration::from_millis(250)
+        // 2 Hz matches the speed chart sample interval and halves UI/GPU work.
+        Duration::from_millis(500)
     }
 }
 
@@ -310,6 +312,7 @@ async fn run_engine(
         load: LoadState::Restoring,
         wake_seq: 0,
         ui_hidden: false,
+        wants_session: false,
         snapshot,
         on_update,
     };
@@ -365,6 +368,7 @@ fn session_options(cfg_dir: &Path, tuning: &TuningProfile, port: u16) -> Session
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(Duration::from_secs(tuning.connect_timeout_secs)),
                 read_write_timeout: Some(Duration::from_secs(tuning.read_write_timeout_secs)),
+                max_request_window: Some(tuning.request_window),
                 ..Default::default()
             }),
         }),
@@ -462,6 +466,22 @@ impl Engine {
             self.set_fatal("Папка загрузок недоступна", short_error(&err), true);
             return;
         }
+
+        let persisted = load_state(&self.data_dir);
+        let session_dir_has_data = self
+            .data_dir
+            .join("session")
+            .read_dir()
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        if !self.wants_session && persisted.torrents.is_empty() && !session_dir_has_data {
+            // Nothing to restore: keep librqbit, DHT and its threads out of
+            // memory until the first torrent is added.
+            self.load = LoadState::Ready;
+            self.publish_snapshot();
+            return;
+        }
+
         let session = match open_session(&self.data_dir, &self.tuning).await {
             Ok(session) => session,
             Err(err) => {
@@ -474,7 +494,6 @@ impl Engine {
             iter.map(|(_, handle)| (handle.info_hash().as_string(), handle.clone()))
                 .collect()
         });
-        let persisted = load_state(&self.data_dir);
         let mut state_changed = false;
         let mut rows: Vec<Row> = Vec::new();
 
@@ -693,11 +712,28 @@ impl Engine {
         }
     }
 
+    async fn ensure_session(&mut self) -> std::result::Result<Arc<Session>, ()> {
+        if let Some(session) = &self.session {
+            return Ok(session.clone());
+        }
+        self.wants_session = true;
+        match open_session(&self.data_dir, &self.tuning).await {
+            Ok(session) => {
+                self.session = Some(session.clone());
+                Ok(session)
+            }
+            Err(err) => {
+                self.set_fatal("Не удалось запустить загрузчик", short_error(&err), false);
+                Err(())
+            }
+        }
+    }
+
     async fn add_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        if self.session.is_none() {
+        if self.fatal.is_some() {
             self.banner = Some(Banner::error("Загрузчик ещё не готов. Повторите попытку"));
             return;
         }
@@ -721,6 +757,9 @@ impl Engine {
             }
         }
 
+        if self.fatal.is_some() {
+            return;
+        }
         if !failed.is_empty() {
             let text = if total == 1 {
                 single_error.unwrap_or_else(|| "Не удалось открыть файл".to_owned())
@@ -772,8 +811,9 @@ impl Engine {
             return AddOutcome::Duplicate(info_hash);
         }
 
-        let Some(session) = self.session.clone() else {
-            return AddOutcome::Failed("Не удалось начать загрузку: загрузчик не готов".to_owned());
+        let session = match self.ensure_session().await {
+            Ok(session) => session,
+            Err(()) => return AddOutcome::Failed("Не удалось запустить загрузчик".to_owned()),
         };
         let folder = unique_folder_path(&self.download_dir, &sanitize_folder_name(&name));
         let folder_ready = ensure_dir_writable(&folder);
@@ -1561,8 +1601,46 @@ mod tests {
         assert_eq!(tick_delay(true, false, false), Duration::from_secs(60));
         assert_eq!(tick_delay(true, false, true), Duration::from_secs(60));
         assert_eq!(tick_delay(false, true, false), Duration::from_secs(60));
-        assert_eq!(tick_delay(true, true, false), Duration::from_millis(250));
+        assert_eq!(tick_delay(true, true, false), Duration::from_millis(500));
         assert_eq!(tick_delay(true, true, true), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn session_options_apply_speed_tuning() {
+        let tuning = tuning_for_test();
+        let opts = session_options(Path::new("."), &tuning, 0);
+        assert_eq!(opts.peer_limit, Some(tuning.peer_limit));
+        assert_eq!(opts.concurrent_init_limit, Some(tuning.concurrent_init));
+        assert_eq!(opts.runtime_worker_threads, Some(tuning.blocking_threads));
+        let peer_opts = opts
+            .connect
+            .as_ref()
+            .and_then(|connect| connect.peer_opts)
+            .expect("peer options");
+        assert_eq!(peer_opts.max_request_window, Some(tuning.request_window));
+        assert_eq!(
+            peer_opts.connect_timeout,
+            Some(Duration::from_secs(tuning.connect_timeout_secs))
+        );
+    }
+
+    #[test]
+    fn fresh_engine_defers_session_until_first_torrent() {
+        let tmp = TempDir::new("engine-lazy-session");
+        let data = tmp.join("data");
+        let downloads = tmp.join("downloads");
+        let handle = EngineHandle::spawn(engine_config(&data, &downloads), Arc::new(|| {}));
+        let snap = wait_until(&handle, Duration::from_secs(10), |s| {
+            s.load == LoadState::Ready
+        });
+        assert!(snap.torrents.is_empty());
+        assert!(snap.fatal.is_none());
+        assert!(!data.join("session").exists());
+        assert!(!data.join("dht.json").exists());
+        handle.send(EngineCommand::Wake);
+        wait_until(&handle, Duration::from_secs(5), |s| s.wake_seq >= 1);
+        assert!(!data.join("session").exists());
+        handle.shutdown();
     }
 
     #[test]

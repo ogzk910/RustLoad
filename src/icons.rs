@@ -97,12 +97,18 @@ fn paint_path(
         return;
     }
     let stroke = Stroke::new(width, color);
-    let screen: Vec<Pos2> = pts.iter().map(|p| m(p.x, p.y)).collect();
-    for pair in screen.windows(2) {
-        painter.line_segment([pair[0], pair[1]], stroke);
+    let mut screen: Vec<Pos2> = pts.iter().map(|p| m(p.x, p.y)).collect();
+    let closed = screen.len() > 2 && (screen[0] - screen[screen.len() - 1]).length() < 0.01;
+    if closed {
+        screen.pop();
+        painter.add(egui::Shape::closed_line(screen.clone(), stroke));
+    } else if screen.len() >= 2 {
+        painter.add(egui::Shape::line(screen.clone(), stroke));
     }
-    for point in &screen {
-        painter.circle_filled(*point, width / 2.0, color);
+    // SVG uses round caps and joins; egui stroked paths have square ends.
+    painter.circle_filled(screen[0], width / 2.0, color);
+    if screen.len() >= 2 && !closed {
+        painter.circle_filled(screen[screen.len() - 1], width / 2.0, color);
     }
 }
 
@@ -171,7 +177,8 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             paint_line(painter, &m, (19.0, 5.0), (5.0, 19.0), width, color);
         }
         Icon::Sun => {
-            painter.circle_stroke(m(12.0, 12.0), 4.0 * unit, stroke);
+            // egui draws a circle stroke outside its radius; SVG strokes are centered.
+            painter.circle_stroke(m(12.0, 12.0), 4.0 * unit - width / 2.0, stroke);
             for (a, b) in [
                 ((12.0, 3.0), (12.0, 5.0)),
                 ((12.0, 19.0), (12.0, 21.0)),
@@ -200,7 +207,7 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             );
         }
         Icon::Alert => {
-            painter.circle_stroke(m(12.0, 12.0), 8.15 * unit, stroke);
+            painter.circle_stroke(m(12.0, 12.0), 8.15 * unit - width / 2.0, stroke);
             paint_line(painter, &m, (12.0, 8.0), (12.0, 12.0), width, color);
             painter.circle_filled(m(12.0, 16.0), width / 2.0, color);
         }

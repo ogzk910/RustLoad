@@ -5,8 +5,8 @@ use egui::{
 
 use crate::theme::{Palette, ThemeMode};
 
-const LOCKUP_W: usize = 832;
-const LOCKUP_H: usize = 192;
+const LOCKUP_W: usize = 416;
+const LOCKUP_H: usize = 96;
 const LOCKUP_DARK_RGBA: &[u8] = include_bytes!("../assets/lockup-dark.rgba");
 const LOCKUP_LIGHT_RGBA: &[u8] = include_bytes!("../assets/lockup-light.rgba");
 
