@@ -246,7 +246,7 @@ fn run_gui() -> Result<()> {
             .with_title("Установка RustLoad")
             .with_inner_size([720.0, 520.0])
             .with_resizable(false)
-            .with_maximize_button(false)
+            .with_decorations(false)
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

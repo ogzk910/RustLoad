@@ -1,15 +1,37 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use eframe::egui;
 
-use crate::app_ui::{UiAction, UiState, draw_app};
+use crate::app_ui::{SUPPORT_URL, UiAction, UiState, draw_app};
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::ipc::IpcServer;
 use crate::model::Banner;
 use crate::paths::validate_writable_dir;
 use crate::store::{Config, ThemeChoice, save_config};
 use crate::theme::{self, ThemeMode};
+use crate::tray::{Tray, open_url};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseDecision {
+    Cancel,
+    HideToTray,
+    Close,
+}
+
+/// Closing while a download is active keeps the engine alive in the tray.
+pub fn close_decision(quit_requested: bool, active: bool, tray_available: bool) -> CloseDecision {
+    if quit_requested {
+        CloseDecision::Close
+    } else if active && tray_available {
+        CloseDecision::HideToTray
+    } else {
+        CloseDecision::Close
+    }
+}
 
 pub fn theme_from_choice(choice: ThemeChoice) -> ThemeMode {
     match choice {
@@ -28,6 +50,9 @@ pub fn choice_from_theme(mode: ThemeMode) -> ThemeChoice {
 pub struct RustLoadApp {
     handle: EngineHandle,
     ipc_server: Option<IpcServer>,
+    tray: Option<Tray>,
+    ui_hidden: Arc<AtomicBool>,
+    quit_requested: Arc<AtomicBool>,
     ui: UiState,
     data_dir: PathBuf,
     config: Config,
@@ -36,10 +61,14 @@ pub struct RustLoadApp {
 }
 
 impl RustLoadApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         handle: EngineHandle,
         ipc_server: Option<IpcServer>,
+        tray: Option<Tray>,
+        ui_hidden: Arc<AtomicBool>,
+        quit_requested: Arc<AtomicBool>,
         data_dir: PathBuf,
         config: Config,
     ) -> Self {
@@ -55,11 +84,34 @@ impl RustLoadApp {
         Self {
             handle,
             ipc_server,
+            tray,
+            ui_hidden,
+            quit_requested,
             ui: UiState::new(snapshot, theme),
             data_dir,
             config,
             last_wake_seq,
             last_dialog_dir,
+        }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context, snapshot: &crate::model::EngineSnapshot) {
+        self.ui_hidden.store(true, Ordering::Relaxed);
+        self.handle.send(EngineCommand::SetUiHidden(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(tray) = &self.tray {
+            let active = snapshot
+                .torrents
+                .iter()
+                .filter(|t| t.status.is_active())
+                .count();
+            let body = if active == 1 {
+                "Загрузка продолжается в трее. Скорость не изменится".to_owned()
+            } else {
+                format!("Загрузки продолжаются в трее: {active}. Скорость не изменится")
+            };
+            tray.notify("RustLoad свёрнут в трей", &body);
         }
     }
 
@@ -140,10 +192,10 @@ impl RustLoadApp {
             UiAction::Resume(hash) => self.handle.send(EngineCommand::Resume(hash)),
             UiAction::Retry(hash) => self.handle.send(EngineCommand::Retry(hash)),
             UiAction::OpenFolder(path) => {
-                if path.is_dir() {
-                    if let Err(err) = Command::new("explorer.exe").arg(&path).spawn() {
-                        tracing::warn!(error = %err, "failed to open explorer");
-                    }
+                if path.is_dir()
+                    && let Err(err) = Command::new("explorer.exe").arg(&path).spawn()
+                {
+                    tracing::warn!(error = %err, "failed to open explorer");
                 }
             }
             UiAction::ConfirmRemove {
@@ -170,14 +222,33 @@ impl RustLoadApp {
                 }
             }
             UiAction::RetryStartup => self.handle.send(EngineCommand::RetryStartup),
+            UiAction::OpenSupport => open_url(SUPPORT_URL),
         }
         ctx.request_repaint();
     }
 }
 
 impl eframe::App for RustLoadApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let snapshot = self.handle.snapshot();
+            let decision = close_decision(
+                self.quit_requested.load(Ordering::Relaxed),
+                snapshot.is_active(),
+                self.tray.is_some(),
+            );
+            if decision == CloseDecision::HideToTray {
+                self.hide_to_tray(ctx, &snapshot);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.ui.snapshot = self.handle.snapshot();
+        let ctx = ui.ctx().clone();
+        let snapshot = self.handle.snapshot();
+        self.ui.snapshot = snapshot;
+        self.ui
+            .record_speed_sample(self.ui.snapshot.total_speed_bps(), Instant::now());
         if self.ui.snapshot.wake_seq != self.last_wake_seq {
             self.last_wake_seq = self.ui.snapshot.wake_seq;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -186,7 +257,6 @@ impl eframe::App for RustLoadApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| draw_app(ui, &mut self.ui))
             .inner;
-        let ctx = ui.ctx().clone();
         for action in actions {
             self.apply_action(action, &ctx);
         }
@@ -194,6 +264,7 @@ impl eframe::App for RustLoadApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.ipc_server.take();
+        self.tray.take();
         self.handle.shutdown();
     }
 }
@@ -201,6 +272,14 @@ impl eframe::App for RustLoadApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_to_tray_only_while_active_and_available() {
+        assert_eq!(close_decision(false, true, true), CloseDecision::HideToTray);
+        assert_eq!(close_decision(false, false, true), CloseDecision::Close);
+        assert_eq!(close_decision(false, true, false), CloseDecision::Close);
+        assert_eq!(close_decision(true, true, true), CloseDecision::Close);
+    }
 
     #[test]
     fn theme_choice_roundtrip() {

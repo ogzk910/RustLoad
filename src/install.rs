@@ -712,7 +712,7 @@ mod tests {
         let (open_with, _) = hkcu
             .create_subkey(format!("{torrent_path}\\OpenWithProgids"))
             .unwrap();
-        open_with.set_value(&old_default, &"").unwrap();
+        open_with.set_value(old_default, &"").unwrap();
         open_with.set_value("SomeOther.Torrent", &"").unwrap();
         let (old_progid, _) = hkcu
             .create_subkey(format!("{prefix}\\Classes\\{old_default}"))

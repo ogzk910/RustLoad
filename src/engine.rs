@@ -3,7 +3,7 @@ use std::fs;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -50,16 +50,18 @@ pub enum EngineCommand {
         delete_files: bool,
     },
     SetDownloadDir(PathBuf),
+    SetUiHidden(bool),
     RetryStartup,
     DismissBanner,
     Wake,
     Shutdown,
 }
 
+#[derive(Clone)]
 pub struct EngineHandle {
     commands: EngineCommandSender,
     snapshot: Arc<Mutex<EngineSnapshot>>,
-    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    join: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl EngineHandle {
@@ -106,7 +108,7 @@ impl EngineHandle {
         Self {
             commands: tx,
             snapshot,
-            join: Mutex::new(Some(join)),
+            join: Arc::new(Mutex::new(Some(join))),
         }
     }
 
@@ -116,6 +118,12 @@ impl EngineHandle {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         self.snapshot.lock().unwrap().clone()
+    }
+
+    /// Reads the latest snapshot without cloning the torrent list.
+    pub fn observe<R>(&self, f: impl FnOnce(&EngineSnapshot) -> R) -> R {
+        let snapshot = self.snapshot.lock().unwrap();
+        f(&snapshot)
     }
 
     pub fn send(&self, command: EngineCommand) {
@@ -249,6 +257,8 @@ struct Row {
     handle: Option<ManagedHandle>,
     saved_total_bytes: u64,
     restore_error: Option<String>,
+    folder_exists: bool,
+    folder_checked_at: Instant,
 }
 
 enum AddOutcome {
@@ -267,8 +277,20 @@ struct Engine {
     fatal: Option<FatalError>,
     load: LoadState,
     wake_seq: u64,
+    ui_hidden: bool,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn tick_delay(has_session: bool, active: bool, ui_hidden: bool) -> Duration {
+    if !has_session || !active {
+        // No periodic wakeups while idle: every command publishes immediately.
+        Duration::from_secs(60)
+    } else if ui_hidden {
+        Duration::from_millis(1000)
+    } else {
+        Duration::from_millis(250)
+    }
 }
 
 async fn run_engine(
@@ -287,15 +309,16 @@ async fn run_engine(
         fatal: None,
         load: LoadState::Restoring,
         wake_seq: 0,
+        ui_hidden: false,
         snapshot,
         on_update,
     };
     engine.initialize().await;
 
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
+        let active = engine.snapshot.lock().unwrap().is_active();
+        let next_tick = tokio::time::Instant::now()
+            + tick_delay(engine.session.is_some(), active, engine.ui_hidden);
         tokio::select! {
             command = rx.recv() => {
                 let Some(command) = command else { break };
@@ -303,8 +326,8 @@ async fn run_engine(
                     break;
                 }
             }
-            _ = ticker.tick() => {
-                if engine.session.is_some() {
+            _ = tokio::time::sleep_until(next_tick) => {
+                if engine.session.is_some() && engine.snapshot.lock().unwrap().is_active() {
                     engine.publish_snapshot();
                 }
             }
@@ -536,18 +559,20 @@ impl Engine {
                     && !record.had_error
                     && restore_error.is_none()
                     && is_paused
+                    && let Err(err) = session.unpause(current).await
                 {
-                    if let Err(err) = session.unpause(current).await {
-                        warn!(error = %short_error(&err), "failed to resume restored torrent");
-                    }
+                    warn!(error = %short_error(&err), "failed to resume restored torrent");
                 }
             }
 
+            let folder_exists = record.output_folder.is_dir();
             rows.push(Row {
                 record,
                 handle,
                 saved_total_bytes: 0,
                 restore_error,
+                folder_exists,
+                folder_checked_at: Instant::now(),
             });
         }
 
@@ -561,11 +586,14 @@ impl Engine {
                 had_error: false,
                 download_root: None,
             };
+            let folder_exists = record.output_folder.is_dir();
             rows.push(Row {
                 record,
                 handle: Some(handle),
                 saved_total_bytes: 0,
                 restore_error: None,
+                folder_exists,
+                folder_checked_at: Instant::now(),
             });
             state_changed = true;
         }
@@ -628,6 +656,12 @@ impl Engine {
                             )));
                         }
                     }
+                    self.publish_snapshot();
+                }
+            }
+            EngineCommand::SetUiHidden(hidden) => {
+                self.ui_hidden = hidden;
+                if !hidden {
                     self.publish_snapshot();
                 }
             }
@@ -778,6 +812,8 @@ impl Engine {
                         handle: Some(handle),
                         saved_total_bytes: total_bytes,
                         restore_error: None,
+                        folder_exists: true,
+                        folder_checked_at: Instant::now(),
                     },
                 );
                 self.save_rows();
@@ -865,13 +901,12 @@ impl Engine {
             return;
         }
 
-        if let Some(old) = self.rows[idx].handle.take() {
-            if let Err(err) = session
+        if let Some(old) = self.rows[idx].handle.take()
+            && let Err(err) = session
                 .delete(TorrentIdOrHash::Hash(old.info_hash()), false)
                 .await
-            {
-                warn!(error = %short_error(&err), "failed to delete failed torrent before retry");
-            }
+        {
+            warn!(error = %short_error(&err), "failed to delete failed torrent before retry");
         }
 
         match add_torrent_to_session(&session, &Bytes::from(bytes), &record.output_folder, false)
@@ -904,13 +939,11 @@ impl Engine {
             return;
         };
         if let (Some(handle), Some(session)) = (self.rows[idx].handle.clone(), self.session.clone())
-        {
-            if let Err(err) = session
+            && let Err(err) = session
                 .delete(TorrentIdOrHash::Hash(handle.info_hash()), false)
                 .await
-            {
-                warn!(error = %short_error(&err), "failed to delete torrent from session");
-            }
+        {
+            warn!(error = %short_error(&err), "failed to delete torrent from session");
         }
         let removed = self.rows.remove(idx);
         if let Err(err) = remove_cached_torrent(&self.data_dir, &removed.record) {
@@ -1021,6 +1054,12 @@ impl Engine {
                     )
                 }
             };
+            // Folder checks are filesystem calls; throttle while visible and
+            // skip them entirely while hidden in the tray.
+            if !self.ui_hidden && row.folder_checked_at.elapsed() >= Duration::from_secs(2) {
+                row.folder_exists = row.record.output_folder.is_dir();
+                row.folder_checked_at = Instant::now();
+            }
             views.push(TorrentView {
                 info_hash: row.record.info_hash.clone(),
                 name: row.record.name.clone(),
@@ -1031,7 +1070,7 @@ impl Engine {
                 eta_secs,
                 status,
                 output_folder: row.record.output_folder.clone(),
-                folder_exists: row.record.output_folder.is_dir(),
+                folder_exists: row.folder_exists,
             });
         }
 
@@ -1515,6 +1554,15 @@ mod tests {
         handle.send(EngineCommand::Wake);
         wait_until(&handle, Duration::from_secs(10), |s| s.wake_seq >= 1);
         handle.shutdown();
+    }
+
+    #[test]
+    fn tick_delay_adapts_to_activity_and_tray() {
+        assert_eq!(tick_delay(true, false, false), Duration::from_secs(60));
+        assert_eq!(tick_delay(true, false, true), Duration::from_secs(60));
+        assert_eq!(tick_delay(false, true, false), Duration::from_secs(60));
+        assert_eq!(tick_delay(true, true, false), Duration::from_millis(250));
+        assert_eq!(tick_delay(true, true, true), Duration::from_millis(1000));
     }
 
     #[test]

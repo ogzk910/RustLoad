@@ -1,0 +1,64 @@
+name: Ошибка
+description: Сообщить о проблеме в RustLoad
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Проверьте, что проблема не описана в существующих issue.
+        Не прикладывайте личные данные и содержимое торрентов.
+  - type: input
+    id: version
+    attributes:
+      label: Версия RustLoad
+      description: Например, 0.1.0 или коммит
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      description: Например, Windows 11 24H2
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести
+      description: Опишите шаги по порядку
+      placeholder: |
+        1. Открыть .torrent
+        2. Свернуть в трей
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактическое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Журнал и дополнительные данные
+      description: Фрагмент `%LOCALAPPDATA%\RustLoad\rustload.log` без личных путей и адресов
+      render: text
+  - type: dropdown
+    id: tray
+    attributes:
+      label: Проявляется ли проблема в трее
+      options:
+        - "Нет"
+        - "Да, при закрытии окна"
+        - "Да, после сворачивания"
+        - "Не знаю"

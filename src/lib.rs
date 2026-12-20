@@ -1,5 +1,7 @@
 pub mod app;
 pub mod app_ui;
+pub mod brand;
+pub mod chrome;
 pub mod engine;
 pub mod format;
 pub mod icons;
@@ -17,4 +19,5 @@ pub(crate) static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod theme;
+pub mod tray;
 pub mod tuning;

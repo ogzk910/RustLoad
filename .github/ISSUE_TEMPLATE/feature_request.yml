@@ -1,0 +1,37 @@
+name: Идея
+description: Предложить улучшение RustLoad
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Опишите задачу и сценарий использования. Не добавляйте рекламные обещания и неподтверждённые цифры.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу это решает
+      description: Что сейчас неудобно или чего не хватает
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы
+      description: Какие ещё варианты рассматривались
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Область
+      options:
+        - label: Интерфейс
+        - label: Движок загрузки
+        - label: Трей и фоновая работа
+        - label: Установщик
+        - label: Документация

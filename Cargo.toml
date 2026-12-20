@@ -2,6 +2,11 @@
 name = "rustload"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+description = "Fast native BitTorrent client for Windows with system tray and hardware auto-tuning"
+authors = ["RustLoad contributors"]
+license = "MIT"
+readme = "README.md"
 default-run = "rustload"
 autobins = false
 
@@ -34,7 +39,14 @@ tracing-appender = "0.2"
 egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation", "Win32_UI_Shell"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 winreg = "0.56"
 
 [target.'cfg(windows)'.build-dependencies]
@@ -45,4 +57,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+debug = false
+incremental = false
+overflow-checks = false
 panic = "abort"

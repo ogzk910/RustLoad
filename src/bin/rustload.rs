@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use eframe::egui;
@@ -14,6 +15,7 @@ use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
 use rustload::ipc::{forward_with_retry, start_ipc_server};
 use rustload::paths::Paths;
 use rustload::store::{Config, load_config, save_config, system_theme};
+use rustload::tray::Tray;
 use rustload::tuning::{TuningProfile, probe_hardware};
 
 const SINGLE_INSTANCE_ID: &str = "RustLoad.SingleInstance";
@@ -143,17 +145,26 @@ fn run() -> Result<()> {
             .with_title("RustLoad")
             .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([760.0, 520.0])
+            .with_decorations(false)
+            .with_resizable(true)
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
 
     let data_dir = paths.data_dir.clone();
+    let ui_hidden = Arc::new(AtomicBool::new(false));
+    let quit_requested = Arc::new(AtomicBool::new(false));
     let result = eframe::run_native(
         "RustLoad",
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+            let on_update_hidden = ui_hidden.clone();
+            let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if !on_update_hidden.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                }
+            });
             let download_dir = config.download_dir.clone();
             let handle = EngineHandle::spawn(
                 EngineConfig {
@@ -173,10 +184,22 @@ fn run() -> Result<()> {
             if !initial_paths.is_empty() {
                 handle.send(EngineCommand::AddPaths(initial_paths));
             }
+            let tray = Tray::start(
+                cc.egui_ctx.clone(),
+                handle.clone(),
+                ui_hidden.clone(),
+                quit_requested.clone(),
+            );
+            if tray.is_none() {
+                tracing::warn!("tray icon unavailable; close will exit normally");
+            }
             Ok(Box::new(RustLoadApp::new(
                 cc,
                 handle,
                 ipc_server,
+                tray,
+                ui_hidden,
+                quit_requested,
                 data_dir.clone(),
                 config,
             )))

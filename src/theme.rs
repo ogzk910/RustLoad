@@ -61,36 +61,36 @@ const fn rgb(hex: u32) -> Color32 {
 pub fn palette(mode: ThemeMode) -> Palette {
     match mode {
         ThemeMode::Dark => Palette {
-            bg: rgb(0x131312),
-            surface: rgb(0x1B1A18),
-            surface_hover: rgb(0x23211E),
-            rail_track: rgb(0x302D28),
-            border: Color32::from_rgba_unmultiplied(241, 237, 230, 23),
-            text: rgb(0xF1EDE6),
-            text_secondary: rgb(0xBDB5A8),
-            text_muted: rgb(0x928B7F),
-            accent: rgb(0xE39A4C),
-            accent_fill: rgb(0xE39A4C),
-            primary_bg: rgb(0xEDE7DC),
-            primary_fg: rgb(0x171614),
-            success: rgb(0x83B98F),
-            danger: rgb(0xEE8178),
+            bg: rgb(0x0B1114),
+            surface: rgb(0x111A1E),
+            surface_hover: rgb(0x18262B),
+            rail_track: rgb(0x26383E),
+            border: Color32::from_rgba_unmultiplied(226, 241, 240, 26),
+            text: rgb(0xF2F7F6),
+            text_secondary: rgb(0xB4C7C9),
+            text_muted: rgb(0x8AA1A5),
+            accent: rgb(0xFF8866),
+            accent_fill: rgb(0xF26B45),
+            primary_bg: rgb(0xEAF2F0),
+            primary_fg: rgb(0x0A1214),
+            success: rgb(0x5BD69B),
+            danger: rgb(0xFF7B7B),
         },
         ThemeMode::Light => Palette {
-            bg: rgb(0xF4F1EB),
-            surface: rgb(0xFBF9F5),
-            surface_hover: rgb(0xEFEAE1),
-            rail_track: rgb(0xE7E1D7),
-            border: Color32::from_rgba_unmultiplied(27, 25, 22, 26),
-            text: rgb(0x1B1916),
-            text_secondary: rgb(0x514B42),
-            text_muted: rgb(0x676055),
-            accent: rgb(0x9E4A0C),
-            accent_fill: rgb(0xBD6014),
-            primary_bg: rgb(0x1E1C19),
-            primary_fg: rgb(0xF7F3EC),
-            success: rgb(0x2E6A43),
-            danger: rgb(0xA23830),
+            bg: rgb(0xEEF2F1),
+            surface: rgb(0xFFFFFF),
+            surface_hover: rgb(0xE3EBE9),
+            rail_track: rgb(0xD3DFDC),
+            border: Color32::from_rgba_unmultiplied(14, 24, 26, 30),
+            text: rgb(0x0E181A),
+            text_secondary: rgb(0x384B4F),
+            text_muted: rgb(0x52666B),
+            accent: rgb(0xB43E1E),
+            accent_fill: rgb(0xBD4624),
+            primary_bg: rgb(0x102326),
+            primary_fg: rgb(0xF4F8F7),
+            success: rgb(0x176E4C),
+            danger: rgb(0xB3262E),
         },
     }
 }
@@ -273,8 +273,9 @@ pub fn apply(ctx: &Context, mode: ThemeMode) {
     style.spacing.item_spacing = vec2(8.0, 8.0);
     style.spacing.button_padding = vec2(16.0, 10.0);
     style.spacing.interact_size = vec2(40.0, 40.0);
-    style.spacing.scroll.bar_width = 8.0;
-    style.spacing.scroll.floating = false;
+    style.spacing.scroll.floating = true;
+    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.floating_width = 3.0;
     style.animation_time = 0.12;
 
     style

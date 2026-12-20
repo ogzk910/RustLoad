@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Безопасность
+    url: https://docs.github.com/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
+    about: О проблемах безопасности сообщайте приватно через GitHub Security Advisories, а не в открытых issue.
+  - name: Поддержать автора
+    url: https://www.donationalerts.com/r/ogzk
+    about: Добровольная поддержка разработки RustLoad.

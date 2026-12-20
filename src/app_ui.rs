@@ -1,25 +1,32 @@
+use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Modifiers, Order, Pos2, Rect,
     Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
+use crate::brand;
+use crate::chrome::{self, TITLEBAR_H, TitleBarOptions};
 use crate::format::{
-    format_bytes, format_eta, format_percent, format_speed, format_speed_parts, plural_loads,
-    plural_peers,
+    format_bytes, format_eta, format_percent, format_speed_parts, plural_loads, plural_peers,
 };
 use crate::icons::{self, Icon};
 use crate::model::{Banner, EngineSnapshot, FatalError, LoadState, TorrentStatus, TorrentView};
 use crate::rail::{self, RailStyle};
 use crate::theme::{self, FontWeight, Palette, ThemeMode};
 
-const HEADER_H: f32 = 72.0;
-const FOOTER_H: f32 = 40.0;
+pub const SUPPORT_URL: &str = "https://www.donationalerts.com/r/ogzk";
+
+const TOOLBAR_H: f32 = 68.0;
+const FOOTER_H: f32 = 44.0;
 const ROW_H: f32 = 136.0;
-const ROW_RADIUS: f32 = 14.0;
-const ICON_BTN: f32 = 40.0;
+const ROW_RADIUS: u8 = 16;
+const ICON_BTN: f32 = 36.0;
 const RIGHT_BLOCK: f32 = 208.0;
+const SPEED_SAMPLES: usize = 120;
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -39,6 +46,7 @@ pub enum UiAction {
     ToggleTheme,
     RetryStartup,
     ChooseFolderForFatal,
+    OpenSupport,
 }
 
 pub struct UiState {
@@ -47,6 +55,8 @@ pub struct UiState {
     pub modal: Option<String>,
     pub local_banner: Option<Banner>,
     pub installed_theme: Option<ThemeMode>,
+    pub speed_samples: VecDeque<u64>,
+    last_sample_at: Option<Instant>,
 }
 
 impl UiState {
@@ -57,7 +67,22 @@ impl UiState {
             modal: None,
             local_banner: None,
             installed_theme: None,
+            speed_samples: VecDeque::new(),
+            last_sample_at: None,
         }
+    }
+
+    pub fn record_speed_sample(&mut self, speed_bps: u64, now: Instant) {
+        if let Some(last) = self.last_sample_at
+            && now.saturating_duration_since(last) < SAMPLE_INTERVAL
+        {
+            return;
+        }
+        self.last_sample_at = Some(now);
+        if self.speed_samples.len() >= SPEED_SAMPLES {
+            self.speed_samples.pop_front();
+        }
+        self.speed_samples.push_back(speed_bps);
     }
 }
 
@@ -74,6 +99,10 @@ pub(crate) fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
         lerp(a.b(), b.b()),
         lerp(a.a(), b.a()),
     )
+}
+
+fn alpha(color: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
 fn short_path(path: &Path) -> String {
@@ -219,12 +248,12 @@ pub(crate) enum ButtonKind {
 }
 
 fn button_font() -> FontId {
-    theme::font(FontWeight::Medium, 16.0)
+    theme::font(FontWeight::Medium, 15.0)
 }
 
 fn button_padding(kind: ButtonKind) -> f32 {
     match kind {
-        ButtonKind::Primary | ButtonKind::Secondary => 24.0,
+        ButtonKind::Primary | ButtonKind::Secondary => 22.0,
         ButtonKind::Danger => 16.0,
         ButtonKind::Quiet => 12.0,
     }
@@ -270,6 +299,7 @@ pub(crate) fn text_button(
         .animate_bool_with_time(id.with("hover"), hovered, 0.12);
     let press_t = if pressed { 0.06 } else { 0.0 };
 
+    let radius = CornerRadius::same(10);
     let (fill, text_color, border) = match kind {
         ButtonKind::Primary => (
             blend(pal.primary_bg, pal.primary_fg, 0.08 * hover_t + press_t),
@@ -296,42 +326,21 @@ pub(crate) fn text_button(
             Stroke::NONE,
         ),
         ButtonKind::Danger => (
-            Color32::from_rgba_unmultiplied(
-                pal.surface_hover.r(),
-                pal.surface_hover.g(),
-                pal.surface_hover.b(),
-                (255.0 * hover_t.max(if pressed { 0.8 } else { 0.0 })) as u8,
+            blend(
+                pal.surface,
+                pal.danger,
+                0.10 * hover_t.max(if pressed { 1.0 } else { 0.0 }),
             ),
             pal.danger,
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0, blend(pal.border, pal.danger, 0.45)),
         ),
     };
-    if kind == ButtonKind::Quiet {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    } else if kind == ButtonKind::Danger {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(8),
-            pal.surface,
-            Stroke::new(1.0, pal.border),
-            StrokeKind::Inside,
-        );
-        if fill.a() > 0 {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-        }
-    } else {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(8),
-            fill,
-            border,
-            StrokeKind::Inside,
-        );
-    }
+    ui.painter()
+        .rect(rect, radius, fill, border, StrokeKind::Inside);
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(1.0),
-            CornerRadius::same(9),
+            CornerRadius::same(11),
             Stroke::new(2.0, pal.accent),
             StrokeKind::Outside,
         );
@@ -384,29 +393,34 @@ pub(crate) fn icon_button(
     let hover_t = ui
         .ctx()
         .animate_bool_with_time(id.with("hover"), hovered, 0.12);
-    let alpha = (255.0 * hover_t.max(if pressed { 0.7 } else { 0.0 })) as u8;
-    if alpha > 0 {
+    let alpha_t = hover_t.max(if pressed { 0.7 } else { 0.0 });
+    if alpha_t > 0.0 {
         ui.painter().rect_filled(
             rect,
-            CornerRadius::same(8),
+            CornerRadius::same(10),
             Color32::from_rgba_unmultiplied(
                 pal.surface_hover.r(),
                 pal.surface_hover.g(),
                 pal.surface_hover.b(),
-                alpha,
+                (255.0 * alpha_t) as u8,
             ),
         );
     }
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(1.0),
-            CornerRadius::same(9),
+            CornerRadius::same(11),
             Stroke::new(2.0, pal.accent),
             StrokeKind::Outside,
         );
     }
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
-    icons::paint(ui.painter(), icon, icon_rect, color);
+    icons::paint(
+        ui.painter(),
+        icon,
+        icon_rect,
+        if hovered { pal.text } else { color },
+    );
 
     let activated = enabled
         && (response.clicked()
@@ -439,23 +453,18 @@ fn folder_button(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Pa
     let hover_t = ui
         .ctx()
         .animate_bool_with_time(id.with("hover"), hovered, 0.12);
-    let alpha = (255.0 * hover_t) as u8;
-    if alpha > 0 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(8),
-            Color32::from_rgba_unmultiplied(
-                pal.surface_hover.r(),
-                pal.surface_hover.g(),
-                pal.surface_hover.b(),
-                alpha,
-            ),
-        );
-    }
+    let fill = blend(pal.surface, pal.surface_hover, hover_t);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
     if enabled && response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(1.0),
-            CornerRadius::same(9),
+            CornerRadius::same(11),
             Stroke::new(2.0, pal.accent),
             StrokeKind::Outside,
         );
@@ -498,6 +507,87 @@ fn folder_button(ui: &mut Ui, rect: Rect, short: &str, full_path: &str, pal: &Pa
     activated
 }
 
+fn support_button_width(ui: &Ui) -> f32 {
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            "Поддержать автора".to_owned(),
+            theme::font(FontWeight::Regular, 13.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    (text_w + 30.0 + 12.0).ceil()
+}
+
+fn support_button(ui: &mut Ui, rect: Rect, pal: &Palette) -> bool {
+    let enabled = ui.is_enabled();
+    let label = "Поддержать автора";
+    let id = ui
+        .scope_id()
+        .with(("support-btn", rect.left().to_bits(), rect.top().to_bits()));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let mut response = ui.interact(rect, id, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hover"), hovered, 0.12);
+    let alpha_t = hover_t.max(if pressed { 0.7 } else { 0.0 });
+    if alpha_t > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(
+                pal.surface_hover.r(),
+                pal.surface_hover.g(),
+                pal.surface_hover.b(),
+                (255.0 * alpha_t) as u8,
+            ),
+        );
+    }
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(9),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+    let icon_rect =
+        Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), vec2(14.0, 14.0));
+    icons::paint(ui.painter(), Icon::Heart, icon_rect, pal.accent);
+    ui.painter().text(
+        pos2(rect.left() + 28.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::font(FontWeight::Regular, 13.0),
+        if hovered {
+            pal.text
+        } else {
+            pal.text_secondary
+        },
+    );
+
+    let activated = enabled
+        && (response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))));
+    if activated {
+        response.request_focus();
+    }
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.on_hover_text("Открыть страницу поддержки автора");
+    activated
+}
+
 pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
@@ -508,6 +598,7 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     let pal = theme::palette(state.theme);
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, pal.bg);
+    chrome::handle_resize_edges(&ctx, area, true);
 
     if let Some(hash) = state.modal.clone()
         && !state.snapshot.torrents.iter().any(|t| t.info_hash == hash)
@@ -566,50 +657,46 @@ fn draw_shell(
     let pad = if area.width() < 840.0 { 24.0 } else { 32.0 };
     let left = area.left() + pad;
     let right = area.right() - pad;
-    let header_center_y = area.top() + HEADER_H / 2.0;
-    let header_bottom = area.top() + HEADER_H;
 
-    let brand_rect = Rect::from_min_max(
-        pos2(left, area.top() + 16.0),
-        pos2(left + 140.0, area.top() + 56.0),
-    );
-    text_node(
+    chrome::draw_title_bar(
         ui,
-        brand_rect,
-        "RustLoad",
-        theme::font(FontWeight::SemiBold, 18.0),
-        pal.text,
-        Align2::LEFT_CENTER,
-        None,
-        None,
+        area,
+        pal,
+        TitleBarOptions {
+            pad,
+            window_controls: true,
+            theme_toggle: None,
+        },
     );
 
+    let toolbar_top = area.top() + TITLEBAR_H;
+    let toolbar_bottom = toolbar_top + TOOLBAR_H;
+    let header_center_y = toolbar_top + TOOLBAR_H / 2.0;
     let normal = state.snapshot.fatal.is_none() && state.snapshot.load == LoadState::Ready;
-
     let theme_icon = match state.theme {
         ThemeMode::Dark => Icon::Moon,
         ThemeMode::Light => Icon::Sun,
     };
 
-    let theme_rect = if normal {
+    if normal {
         let open_label = "Открыть .torrent";
         let open_w = button_width(ui, open_label, ButtonKind::Primary);
         let open_rect = Rect::from_min_size(
             pos2(right - open_w, header_center_y - 22.0),
             vec2(open_w, 44.0),
         );
-        let theme_right = open_rect.left() - 12.0;
+        let theme_right = open_rect.left() - 10.0;
         let theme_rect = Rect::from_min_size(
-            pos2(theme_right - ICON_BTN, header_center_y - 20.0),
-            vec2(ICON_BTN, ICON_BTN),
+            pos2(theme_right - 40.0, header_center_y - 20.0),
+            vec2(40.0, 40.0),
         );
-        let folder_right = theme_rect.left() - 8.0;
-        let avail = folder_right - (left + 160.0);
-        let folder_w = avail.min(320.0);
-        if folder_w >= 120.0 {
+        let folder_right = theme_rect.left() - 10.0;
+        let avail = folder_right - left;
+        let folder_w = avail.min(340.0);
+        if folder_w >= 140.0 {
             let folder_rect = Rect::from_min_size(
-                pos2(folder_right - folder_w, header_center_y - 20.0),
-                vec2(folder_w, 40.0),
+                pos2(folder_right - folder_w, header_center_y - 22.0),
+                vec2(folder_w, 44.0),
             );
             let full = state.snapshot.download_dir.display().to_string();
             let short = short_path(&state.snapshot.download_dir);
@@ -630,12 +717,9 @@ fn draw_shell(
         if text_button(ui, open_rect, open_label, ButtonKind::Primary, pal) {
             actions.push(UiAction::OpenFileDialog);
         }
-        theme_rect
     } else {
-        let theme_rect = Rect::from_min_size(
-            pos2(right - ICON_BTN, header_center_y - 20.0),
-            vec2(ICON_BTN, ICON_BTN),
-        );
+        let theme_rect =
+            Rect::from_min_size(pos2(right - 40.0, header_center_y - 20.0), vec2(40.0, 40.0));
         if icon_button(
             ui,
             theme_rect,
@@ -646,12 +730,10 @@ fn draw_shell(
         ) {
             actions.push(UiAction::ToggleTheme);
         }
-        theme_rect
-    };
-    let _ = theme_rect;
+    }
 
     ui.painter().line_segment(
-        [pos2(left, header_bottom), pos2(right, header_bottom)],
+        [pos2(left, toolbar_bottom), pos2(right, toolbar_bottom)],
         Stroke::new(1.0, pal.border),
     );
 
@@ -661,7 +743,7 @@ fn draw_shell(
         .or_else(|| state.snapshot.banner.clone());
     let highlight = banner.as_ref().and_then(|b| b.highlight_hash.clone());
 
-    let mut content_top = header_bottom + 16.0;
+    let mut content_top = toolbar_bottom + 20.0;
     if let Some(banner) = &banner {
         let banner_rect =
             Rect::from_min_max(pos2(left, content_top), pos2(right, content_top + 48.0));
@@ -675,7 +757,7 @@ fn draw_shell(
         let icon_color = if banner.is_error {
             pal.danger
         } else {
-            pal.text_secondary
+            pal.accent
         };
         let icon_rect = Rect::from_center_size(
             pos2(banner_rect.left() + 24.0, banner_rect.center().y),
@@ -683,11 +765,8 @@ fn draw_shell(
         );
         icons::paint(ui.painter(), Icon::Alert, icon_rect, icon_color);
 
-        let close_rect = Rect::from_min_size(
-            pos2(
-                banner_rect.right() - 8.0 - ICON_BTN,
-                banner_rect.center().y - 20.0,
-            ),
+        let close_rect = Rect::from_center_size(
+            pos2(banner_rect.right() - 26.0, banner_rect.center().y),
             vec2(ICON_BTN, ICON_BTN),
         );
         let text_rect = Rect::from_min_max(
@@ -718,18 +797,30 @@ fn draw_shell(
     }
 
     let footer_top = area.bottom() - FOOTER_H;
-    let content_bottom = footer_top - 8.0;
+    let content_bottom = footer_top - 12.0;
     let content_rect = Rect::from_min_max(pos2(left, content_top), pos2(right, content_bottom));
 
+    ui.painter().line_segment(
+        [pos2(left, footer_top), pos2(right, footer_top)],
+        Stroke::new(1.0, pal.border),
+    );
+    let support_w = support_button_width(ui);
+    let support_rect = Rect::from_min_size(
+        pos2(right - support_w, footer_top + (FOOTER_H - 32.0) / 2.0),
+        vec2(support_w, 32.0),
+    );
+    if support_button(ui, support_rect, pal) {
+        actions.push(UiAction::OpenSupport);
+    }
     let tuning_rect = Rect::from_min_max(
         pos2(left, footer_top + 4.0),
-        pos2(right, area.bottom() - 4.0),
+        pos2(support_rect.left() - 16.0, area.bottom() - 4.0),
     );
     text_node(
         ui,
         tuning_rect,
         &state.snapshot.tuning_line,
-        theme::font(FontWeight::Mono, 13.0),
+        theme::font(FontWeight::Mono, 12.0),
         pal.text_muted,
         Align2::LEFT_CENTER,
         Some(tuning_rect.width()),
@@ -756,6 +847,7 @@ fn draw_shell(
             ui,
             content_rect,
             &state.snapshot,
+            &state.speed_samples,
             highlight.as_deref(),
             pal,
             actions,
@@ -771,7 +863,7 @@ fn draw_fatal(
     pal: &Palette,
     actions: &mut Vec<UiAction>,
 ) {
-    let max_w = content.width().min(520.0);
+    let max_w = content.width().min(540.0);
     let title_font = theme::font(FontWeight::SemiBold, 24.0);
     let msg_font = theme::font(FontWeight::Regular, 14.0);
     let msg_h = wrapped_height(ui, &fatal.message, msg_font.clone(), max_w);
@@ -784,11 +876,22 @@ fn draw_fatal(
     };
     let gap = if fatal.can_change_folder { 12.0 } else { 0.0 };
     let total_btn_w = change_w + gap + retry_w;
-    let block_h = 32.0 + 12.0 + msg_h + 24.0 + btn_h;
+    let block_h = 48.0 + 16.0 + 32.0 + 10.0 + msg_h + 24.0 + btn_h;
     let top = content.center().y - block_h / 2.0;
     let cx = content.center().x;
 
-    let title_rect = Rect::from_center_size(pos2(cx, top + 16.0), vec2(max_w, 32.0));
+    let icon_center = pos2(cx, top + 24.0);
+    ui.painter()
+        .circle_filled(icon_center, 24.0, alpha(pal.danger, 28));
+    icons::paint(
+        ui.painter(),
+        Icon::Alert,
+        Rect::from_center_size(icon_center, vec2(20.0, 20.0)),
+        pal.danger,
+    );
+
+    let title_top = top + 48.0 + 16.0;
+    let title_rect = Rect::from_center_size(pos2(cx, title_top + 16.0), vec2(max_w, 32.0));
     text_node(
         ui,
         title_rect,
@@ -799,7 +902,7 @@ fn draw_fatal(
         Some(max_w),
         None,
     );
-    let msg_top = top + 32.0 + 12.0;
+    let msg_top = title_top + 32.0 + 10.0;
     wrapped_node(
         ui,
         pos2(cx, msg_top),
@@ -831,25 +934,28 @@ fn draw_fatal(
 }
 
 fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAction>) {
-    let total_h = 32.0 + 12.0 + 20.0 + 24.0 + 44.0 + 28.0 + 4.0;
+    let total_h = 56.0 + 20.0 + 34.0 + 10.0 + 22.0 + 24.0 + 44.0 + 28.0 + 4.0;
     let top = content.center().y - total_h / 2.0;
     let cx = content.center().x;
 
-    let title_rect = Rect::from_center_size(pos2(cx, top + 16.0), vec2(content.width(), 32.0));
+    let mark_rect = Rect::from_center_size(pos2(cx, top + 28.0), vec2(56.0, 56.0));
+    brand::paint_mark(ui.painter(), mark_rect);
+
+    let title_top = top + 56.0 + 20.0;
+    let title_rect =
+        Rect::from_center_size(pos2(cx, title_top + 17.0), vec2(content.width(), 34.0));
     text_node(
         ui,
         title_rect,
         "Перетащите .torrent сюда",
-        theme::font(FontWeight::Medium, 24.0),
+        theme::font(FontWeight::SemiBold, 26.0),
         pal.text,
         Align2::CENTER_CENTER,
         Some(content.width()),
         None,
     );
-    let sub_rect = Rect::from_center_size(
-        pos2(cx, top + 32.0 + 12.0 + 10.0),
-        vec2(content.width(), 20.0),
-    );
+    let sub_top = title_top + 34.0 + 10.0;
+    let sub_rect = Rect::from_center_size(pos2(cx, sub_top + 11.0), vec2(content.width(), 22.0));
     text_node(
         ui,
         sub_rect,
@@ -860,10 +966,10 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
         Some(content.width()),
         None,
     );
-    let btn_w = button_width(ui, "Выбрать файл", ButtonKind::Secondary);
-    let btn_top = top + 32.0 + 12.0 + 20.0 + 24.0;
+    let btn_w = button_width(ui, "Выбрать файл", ButtonKind::Primary);
+    let btn_top = sub_top + 22.0 + 24.0;
     let btn_rect = Rect::from_min_size(pos2(cx - btn_w / 2.0, btn_top), vec2(btn_w, 44.0));
-    if text_button(ui, btn_rect, "Выбрать файл", ButtonKind::Secondary, pal) {
+    if text_button(ui, btn_rect, "Выбрать файл", ButtonKind::Primary, pal) {
         actions.push(UiAction::OpenFileDialog);
     }
 
@@ -896,56 +1002,194 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     );
 }
 
+fn draw_sparkline(painter: &egui::Painter, rect: Rect, samples: &VecDeque<u64>, pal: &Palette) {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let bottom = rect.bottom();
+    painter.line_segment(
+        [pos2(rect.left(), bottom), pos2(rect.right(), bottom)],
+        Stroke::new(1.0, pal.rail_track),
+    );
+    if samples.is_empty() {
+        painter.circle_filled(pos2(rect.right() - 2.0, bottom), 2.5, pal.accent);
+        return;
+    }
+    let max = samples.iter().copied().max().unwrap_or(0).max(1) as f64;
+    let count = samples.len();
+    let points: Vec<Pos2> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            let x = if count <= 1 {
+                rect.right()
+            } else {
+                rect.left() + rect.width() * i as f32 / (count - 1) as f32
+            };
+            let ratio = ((value as f64) / max).clamp(0.0, 1.0) as f32;
+            pos2(x, bottom - ratio * (rect.height() - 4.0))
+        })
+        .collect();
+
+    let fill = alpha(pal.accent, 30);
+    for pair in points.windows(2) {
+        let quad = vec![
+            pair[0],
+            pair[1],
+            pos2(pair[1].x, bottom),
+            pos2(pair[0].x, bottom),
+        ];
+        painter.add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
+    }
+    if points.len() >= 2 {
+        painter.add(egui::Shape::line(
+            points.clone(),
+            Stroke::new(1.8, pal.accent),
+        ));
+    }
+    if let Some(last) = points.last() {
+        painter.circle_filled(*last, 3.0, pal.accent);
+        painter.circle_filled(*last, 1.3, pal.bg);
+    }
+}
+
+fn draw_speed_console(
+    ui: &mut Ui,
+    rect: Rect,
+    snapshot: &EngineSnapshot,
+    history: &VecDeque<u64>,
+    pal: &Palette,
+) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(ROW_RADIUS),
+        pal.surface,
+        Stroke::new(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 24.0, rect.top()),
+        pos2(rect.right() - 24.0, rect.bottom()),
+    );
+    let count = snapshot.torrents.len();
+    let count_text = format!("{count} {}", plural_loads(count));
+    let top_text = Rect::from_min_max(
+        pos2(inner.left(), rect.top() + 14.0),
+        pos2(inner.left() + 200.0, rect.top() + 36.0),
+    );
+    text_node(
+        ui,
+        top_text,
+        &count_text,
+        theme::font(FontWeight::Mono, 13.0),
+        pal.text_muted,
+        Align2::LEFT_CENTER,
+        Some(top_text.width()),
+        None,
+    );
+    let total_speed = snapshot.total_speed_bps();
+    let (number, unit) = format_speed_parts(total_speed);
+    let total_text = format!("всего {} {}", number, unit);
+    let right_top = Rect::from_min_max(
+        pos2(inner.center().x, rect.top() + 14.0),
+        pos2(inner.right(), rect.top() + 36.0),
+    );
+    text_node(
+        ui,
+        right_top,
+        &total_text,
+        theme::font(FontWeight::Mono, 13.0),
+        pal.text_muted,
+        Align2::RIGHT_CENTER,
+        Some(right_top.width()),
+        None,
+    );
+
+    let number_font = theme::font(FontWeight::MonoMedium, 38.0);
+    let unit_font = theme::font(FontWeight::Mono, 14.0);
+    let number_w = ui
+        .painter()
+        .layout_no_wrap(number.clone(), number_font.clone(), pal.accent)
+        .size()
+        .x;
+    let baseline_y = rect.top() + 62.0;
+    painter_text_node(
+        ui,
+        Rect::from_min_max(
+            pos2(inner.left(), baseline_y - 24.0),
+            pos2(inner.left() + number_w + 2.0, baseline_y + 24.0),
+        ),
+        &number,
+        number_font,
+        pal.accent,
+        Align2::LEFT_CENTER,
+    );
+    let unit_rect = Rect::from_min_max(
+        pos2(inner.left() + number_w + 8.0, baseline_y - 12.0),
+        pos2(inner.right(), baseline_y + 12.0),
+    );
+    text_node(
+        ui,
+        unit_rect,
+        unit,
+        unit_font,
+        pal.text_secondary,
+        Align2::LEFT_CENTER,
+        Some(unit_rect.width()),
+        None,
+    );
+
+    let chart_w = (rect.width() * 0.34).clamp(170.0, 300.0);
+    let chart_rect = Rect::from_min_max(
+        pos2(inner.right() - chart_w, rect.top() + 44.0),
+        pos2(inner.right(), rect.top() + 86.0),
+    );
+    draw_sparkline(ui.painter(), chart_rect, history, pal);
+}
+
+fn painter_text_node(
+    ui: &mut Ui,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    align: Align2,
+) {
+    ui.painter()
+        .text(text_pos(rect, align), align, text, font, color);
+    let id = ui.scope_id().with((
+        "painter-text",
+        text,
+        rect.left().to_bits(),
+        rect.top().to_bits(),
+    ));
+    let response = ui.interact(rect, id, Sense::hover());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, enabled, text));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_list(
     ui: &mut Ui,
     content: Rect,
     snapshot: &EngineSnapshot,
+    history: &VecDeque<u64>,
     highlight: Option<&str>,
     pal: &Palette,
     actions: &mut Vec<UiAction>,
     modal: &mut Option<String>,
 ) {
-    let summary_h = 24.0;
-    let count = snapshot.torrents.len();
-    let count_text = format!("{count} {}", plural_loads(count));
-    let summary_left = Rect::from_min_max(
+    let console_h = 104.0;
+    let console_rect = Rect::from_min_max(
         pos2(content.left(), content.top()),
-        pos2(content.center().x, content.top() + summary_h),
+        pos2(content.right(), content.top() + console_h),
     );
-    text_node(
-        ui,
-        summary_left,
-        &count_text,
-        theme::font(FontWeight::Mono, 13.0),
-        pal.text_muted,
-        Align2::LEFT_CENTER,
-        None,
-        None,
-    );
-    let speed = snapshot.total_speed_bps();
-    if speed > 0 {
-        let speed_text = format!("всего {}", format_speed(speed));
-        let summary_right = Rect::from_min_max(
-            pos2(content.center().x, content.top()),
-            pos2(content.right(), content.top() + summary_h),
-        );
-        text_node(
-            ui,
-            summary_right,
-            &speed_text,
-            theme::font(FontWeight::Mono, 13.0),
-            pal.text_muted,
-            Align2::RIGHT_CENTER,
-            None,
-            None,
-        );
-    }
+    draw_speed_console(ui, console_rect, snapshot, history, pal);
 
     let scroll_rect = Rect::from_min_max(
-        pos2(content.left(), content.top() + summary_h + 12.0),
+        pos2(content.left(), console_rect.bottom() + 12.0),
         content.max,
     );
-    let rows = snapshot.torrents.clone();
     ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("torrent-list")
@@ -953,7 +1197,7 @@ fn draw_list(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 let width = ui.available_width();
-                for view in &rows {
+                for view in &snapshot.torrents {
                     let (row_rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
                     let is_highlight = highlight == Some(view.info_hash.as_str());
                     draw_row(ui, row_rect, view, is_highlight, pal, actions, modal);
@@ -1021,6 +1265,25 @@ fn row_meta(view: &TorrentView, pal: &Palette) -> (String, Color32) {
     }
 }
 
+fn row_status_visual(view: &TorrentView, pal: &Palette) -> (Icon, Color32, Color32) {
+    match &view.status {
+        TorrentStatus::Downloading => (Icon::Download, pal.accent, alpha(pal.accent, 30)),
+        TorrentStatus::SearchingPeers => (
+            Icon::Download,
+            pal.text_secondary,
+            alpha(pal.text_secondary, 20),
+        ),
+        TorrentStatus::Connecting => (Icon::Download, pal.text_muted, alpha(pal.text_muted, 18)),
+        TorrentStatus::Paused => (
+            Icon::Pause,
+            pal.text_secondary,
+            alpha(pal.text_secondary, 20),
+        ),
+        TorrentStatus::Completed => (Icon::Check, pal.success, alpha(pal.success, 28)),
+        TorrentStatus::Error(_) => (Icon::Alert, pal.danger, alpha(pal.danger, 30)),
+    }
+}
+
 fn draw_row(
     ui: &mut Ui,
     row_rect: Rect,
@@ -1039,7 +1302,7 @@ fn draw_row(
     let border = if highlight { pal.accent } else { pal.border };
     ui.painter().rect(
         row_rect,
-        CornerRadius::same(ROW_RADIUS as u8),
+        CornerRadius::same(ROW_RADIUS),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
@@ -1053,11 +1316,26 @@ fn draw_row(
         pos2(inner.left(), inner.bottom() - 4.0),
         pos2(inner.right(), inner.bottom()),
     );
+    let top_rect = Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 36.0));
     let second_rect = Rect::from_min_max(
-        pos2(inner.left(), rail_rect.top() - 12.0 - 40.0),
+        pos2(inner.left(), rail_rect.top() - 12.0 - 36.0),
         pos2(inner.right(), rail_rect.top() - 12.0),
     );
-    let top_rect = Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 34.0));
+
+    let (tile_icon, tile_color, tile_bg) = row_status_visual(view, pal);
+    let tile_rect = Rect::from_min_size(
+        pos2(inner.left(), top_rect.top() + 18.0 - 20.0),
+        vec2(40.0, 40.0),
+    );
+    ui.painter()
+        .rect_filled(tile_rect, CornerRadius::same(12), tile_bg);
+    icons::paint(
+        ui.painter(),
+        tile_icon,
+        Rect::from_center_size(tile_rect.center(), vec2(18.0, 18.0)),
+        tile_color,
+    );
+    let name_left = tile_rect.right() + 14.0;
 
     let right_w = RIGHT_BLOCK.min((inner.width() * 0.55).max(0.0));
     let right_rect = Rect::from_min_max(
@@ -1065,14 +1343,14 @@ fn draw_row(
         pos2(inner.right(), top_rect.bottom()),
     );
     let name_rect = Rect::from_min_max(
-        pos2(inner.left(), top_rect.top()),
+        pos2(name_left, top_rect.top()),
         pos2(right_rect.left() - 16.0, top_rect.bottom()),
     );
     text_node(
         ui,
         name_rect,
         &view.name,
-        theme::font(FontWeight::Medium, 18.0),
+        theme::font(FontWeight::Medium, 17.0),
         pal.text,
         Align2::LEFT_CENTER,
         Some(name_rect.width()),
@@ -1082,7 +1360,7 @@ fn draw_row(
     match &view.status {
         TorrentStatus::Downloading => {
             let (number, unit) = format_speed_parts(view.speed_bps);
-            let unit_font = theme::font(FontWeight::Mono, 14.0);
+            let unit_font = theme::font(FontWeight::Mono, 13.0);
             let unit_w = ui
                 .painter()
                 .layout_no_wrap(unit.to_owned(), unit_font.clone(), pal.text_secondary)
@@ -1106,7 +1384,7 @@ fn draw_row(
                 ui,
                 number_rect,
                 &number,
-                theme::font(FontWeight::MonoMedium, 28.0),
+                theme::font(FontWeight::MonoMedium, 30.0),
                 pal.accent,
                 Align2::RIGHT_CENTER,
                 None,
@@ -1288,7 +1566,7 @@ fn draw_row(
         meta_right = pct_rect.left() - 16.0;
     }
     let meta_rect = Rect::from_min_max(
-        pos2(second_rect.left(), second_rect.top()),
+        pos2(name_left, second_rect.top()),
         pos2(meta_right, second_rect.bottom()),
     );
     let (meta, meta_color) = row_meta(view, pal);
@@ -1340,7 +1618,7 @@ fn draw_modal(
     row: &TorrentView,
     actions: &mut Vec<UiAction>,
 ) {
-    let card_size = vec2(480.0, 224.0);
+    let card_size = vec2(500.0, 236.0);
     let card_pos = pos2(
         (area.center().x - card_size.x / 2.0).round(),
         (area.center().y - card_size.y / 2.0).round(),
@@ -1353,18 +1631,17 @@ fn draw_modal(
         .order(Order::Foreground)
         .fixed_pos(area.min)
         .show(ctx, |ui| {
-            let (screen_rect, backdrop) =
-                ui.allocate_exact_size(area.size(), Sense::click());
+            let (screen_rect, backdrop) = ui.allocate_exact_size(area.size(), Sense::click());
             ui.painter()
-                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(140));
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(150));
             ui.painter().rect(
                 card_rect,
-                CornerRadius::same(16),
+                CornerRadius::same(18),
                 pal.surface,
                 Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
             );
-            let inner = card_rect.shrink2(vec2(24.0, 24.0));
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
 
             let title_rect = Rect::from_min_max(
                 inner.left_top(),
@@ -1406,22 +1683,20 @@ fn draw_modal(
                 false,
             );
 
-            let btn_y = inner.bottom() - 40.0;
+            let btn_y = inner.bottom() - 44.0;
             let w_keep = button_width(ui, "Оставить файлы", ButtonKind::Primary);
             let w_del = button_width(ui, "Удалить файлы", ButtonKind::Danger);
             let w_cancel = button_width(ui, "Отмена", ButtonKind::Quiet);
             let keep_rect = Rect::from_min_size(
                 pos2(inner.right() - w_keep, btn_y),
-                vec2(w_keep, 40.0),
+                vec2(w_keep, 44.0),
             );
             let delete_rect = Rect::from_min_size(
                 pos2(keep_rect.left() - 8.0 - w_del, btn_y),
-                vec2(w_del, 40.0),
+                vec2(w_del, 44.0),
             );
-            let cancel_rect = Rect::from_min_size(
-                pos2(inner.left(), btn_y),
-                vec2(w_cancel, 40.0),
-            );
+            let cancel_rect =
+                Rect::from_min_size(pos2(inner.left(), btn_y), vec2(w_cancel, 44.0));
 
             let cancel_id = text_button_id(ui, "Отмена", cancel_rect);
             let delete_id = text_button_id(ui, "Удалить файлы", delete_rect);
@@ -1500,7 +1775,7 @@ mod tests {
     fn harness(state: UiState, size: (f32, f32)) -> Harness<'static, TestState> {
         Harness::<TestState>::builder()
             .with_size(egui::vec2(size.0, size.1))
-            .with_context_setup(|ctx| theme::install_fonts(ctx))
+            .with_context_setup(theme::install_fonts)
             .build_ui_state(
                 |ui, st: &mut TestState| {
                     egui::CentralPanel::default()
@@ -1593,6 +1868,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn view(
         hash: &str,
         name: &str,
@@ -1721,11 +1997,15 @@ mod tests {
             (1000.0, 1080.0),
         );
         h.run();
-        h.get_by_label("24,8");
-        h.get_by_label("МБ/с");
+        assert_eq!(h.query_all_by_label("24,8").count(), 2);
+        assert_eq!(h.query_all_by_label("МБ/с").count(), 2);
         h.get_by_label("42%");
         h.get_by_label("Ищем пиров");
         assert!(h.query_all_by_label("Пауза").count() >= 2);
+        h.get_by_label("Поддержать автора").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::OpenSupport));
+        assert_eq!(SUPPORT_URL, "https://www.donationalerts.com/r/ogzk");
         h.get_by_label("Готово");
         h.get_by_label("Ошибка");
         h.get_by_label("Диск переполнен");

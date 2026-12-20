@@ -12,8 +12,13 @@ New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 $stub = "$root\target\release\rustload-setup.exe"
 $app = "$root\target\release\rustload.exe"
 $out = "$root\dist\RustLoad-Setup.exe"
+$portable = "$root\dist\RustLoad.exe"
 
 $pack = Start-Process -FilePath $stub -ArgumentList "pack `"$stub`" `"$app`" `"$out`"" -Wait -PassThru -WindowStyle Hidden
 if ($pack.ExitCode -ne 0) { throw 'Failed to pack RustLoad-Setup.exe' }
 
-Get-Item $out | Select-Object FullName, Length
+Copy-Item -LiteralPath $app -Destination $portable -Force
+$hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  RustLoad-Setup.exe" | Set-Content -LiteralPath "$out.sha256" -Encoding Ascii
+
+Get-Item -LiteralPath $out, $portable | Select-Object FullName, Length

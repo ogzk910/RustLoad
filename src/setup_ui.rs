@@ -6,9 +6,9 @@ use egui::{
 };
 
 use crate::app_ui::{
-    ButtonKind, blend, button_width, icon_button, text_button, text_node, wrapped_height,
-    wrapped_node,
+    ButtonKind, blend, button_width, text_button, text_node, wrapped_height, wrapped_node,
 };
+use crate::chrome::{self, TITLEBAR_H, TitleBarOptions};
 use crate::icons::{self, Icon};
 use crate::install::InstallStep;
 use crate::rail::{self, RailStyle};
@@ -135,57 +135,42 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, pal.bg);
 
-    let left = area.left() + PAD;
-    let right = area.right() - PAD;
-    let center_y = area.top() + 40.0;
-
-    let brand_rect = Rect::from_min_size(pos2(left, center_y - 16.0), vec2(220.0, 32.0));
-    text_node(
+    let chrome_events = chrome::draw_title_bar(
         ui,
-        brand_rect,
-        "RustLoad",
-        theme::font(FontWeight::SemiBold, 18.0),
-        pal.text,
-        Align2::LEFT_CENTER,
-        None,
-        None,
-    );
-    let theme_rect = Rect::from_min_size(pos2(right - 40.0, center_y - 20.0), vec2(40.0, 40.0));
-    let theme_icon = match state.theme {
-        ThemeMode::Dark => Icon::Moon,
-        ThemeMode::Light => Icon::Sun,
-    };
-    if icon_button(
-        ui,
-        theme_rect,
-        theme_icon,
-        "Сменить тему",
-        pal.text_secondary,
+        area,
         &pal,
-    ) {
+        TitleBarOptions {
+            pad: PAD,
+            window_controls: false,
+            theme_toggle: Some(state.theme),
+        },
+    );
+    if chrome_events.theme_clicked {
         actions.push(SetupAction::ToggleTheme);
     }
-    ui.painter().line_segment(
-        [pos2(left, 80.0), pos2(right, 80.0)],
-        Stroke::new(1.0, pal.border),
-    );
 
+    let left = area.left() + PAD;
+    let right = area.right() - PAD;
+    let header_bottom = area.top() + TITLEBAR_H;
     let button_y = area.bottom() - 96.0;
 
     match &state.stage {
         SetupStage::Choose => {
-            let title_rect = Rect::from_min_max(pos2(left, 100.0), pos2(right, 140.0));
+            let block_h = 38.0 + 8.0 + 22.0 + 28.0 + 16.0 + 10.0 + 44.0 + 20.0 + 40.0;
+            let top = header_bottom + ((button_y - header_bottom - block_h) / 2.0).max(24.0);
+            let title_rect = Rect::from_min_max(pos2(left, top), pos2(right, top + 38.0));
             text_node(
                 ui,
                 title_rect,
                 "Установка",
-                theme::font(FontWeight::Medium, 28.0),
+                theme::font(FontWeight::SemiBold, 28.0),
                 pal.text,
                 Align2::LEFT_CENTER,
                 Some(title_rect.width()),
                 None,
             );
-            let sub_rect = Rect::from_min_max(pos2(left, 144.0), pos2(right, 166.0));
+            let sub_top = top + 38.0 + 8.0;
+            let sub_rect = Rect::from_min_max(pos2(left, sub_top), pos2(right, sub_top + 22.0));
             text_node(
                 ui,
                 sub_rect,
@@ -197,25 +182,31 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 None,
             );
 
-            let label_rect = Rect::from_min_max(pos2(left, 204.0), pos2(right, 224.0));
+            let label_top = sub_top + 22.0 + 28.0;
+            let label_rect =
+                Rect::from_min_max(pos2(left, label_top), pos2(right, label_top + 16.0));
             text_node(
                 ui,
                 label_rect,
                 "Папка установки",
-                theme::font(FontWeight::Mono, 13.0),
+                theme::font(FontWeight::Mono, 12.0),
                 pal.text_muted,
                 Align2::LEFT_CENTER,
                 None,
                 None,
             );
 
+            let field_top = label_top + 16.0 + 10.0;
             let edit_w = button_width(ui, "Изменить", ButtonKind::Secondary);
-            let edit_rect = Rect::from_min_size(pos2(right - edit_w, 230.0), vec2(edit_w, 40.0));
-            let field_rect =
-                Rect::from_min_max(pos2(left, 228.0), pos2(edit_rect.left() - 12.0, 272.0));
+            let edit_rect =
+                Rect::from_min_size(pos2(right - edit_w, field_top), vec2(edit_w, 44.0));
+            let field_rect = Rect::from_min_max(
+                pos2(left, field_top),
+                pos2(edit_rect.left() - 12.0, field_top + 44.0),
+            );
             ui.painter().rect(
                 field_rect,
-                CornerRadius::same(8),
+                CornerRadius::same(10),
                 pal.surface,
                 Stroke::new(1.0, pal.border),
                 StrokeKind::Inside,
@@ -236,7 +227,9 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 actions.push(SetupAction::PickFolder);
             }
 
-            let checkbox_rect = Rect::from_min_size(pos2(left, 292.0), vec2(right - left, 40.0));
+            let checkbox_top = field_top + 44.0 + 20.0;
+            let checkbox_rect =
+                Rect::from_min_size(pos2(left, checkbox_top), vec2(right - left, 40.0));
             checkbox_row(
                 ui,
                 checkbox_rect,
@@ -265,7 +258,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 ui,
                 hint_rect,
                 "Без прав администратора · Установка только для текущего пользователя",
-                theme::font(FontWeight::Mono, 13.0),
+                theme::font(FontWeight::Mono, 12.0),
                 pal.text_muted,
                 Align2::LEFT_CENTER,
                 Some(hint_rect.width()),
@@ -274,18 +267,20 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
         }
         SetupStage::Installing { fraction, step } => {
             let fraction = fraction.clamp(0.0, 1.0);
-            let title_rect = Rect::from_min_max(pos2(left, 104.0), pos2(right, 142.0));
+            let top = header_bottom + 84.0;
+            let title_rect = Rect::from_min_max(pos2(left, top), pos2(right, top + 38.0));
             text_node(
                 ui,
                 title_rect,
                 "Установка RustLoad",
-                theme::font(FontWeight::Medium, 28.0),
+                theme::font(FontWeight::SemiBold, 28.0),
                 pal.text,
                 Align2::LEFT_CENTER,
                 Some(title_rect.width()),
                 None,
             );
-            let step_rect = Rect::from_min_max(pos2(left, 154.0), pos2(right, 176.0));
+            let step_top = top + 38.0 + 10.0;
+            let step_rect = Rect::from_min_max(pos2(left, step_top), pos2(right, step_top + 22.0));
             text_node(
                 ui,
                 step_rect,
@@ -297,18 +292,23 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 None,
             );
             let percent_text = format!("{}%", (fraction * 100.0).round() as u32);
-            let percent_rect = Rect::from_min_max(pos2(left, 200.0), pos2(right, 240.0));
+            let percent_top = step_top + 22.0 + 24.0;
+            let percent_rect =
+                Rect::from_min_max(pos2(left, percent_top), pos2(right, percent_top + 60.0));
             text_node(
                 ui,
                 percent_rect,
                 &percent_text,
-                theme::font(FontWeight::MonoMedium, 28.0),
+                theme::font(FontWeight::MonoMedium, 48.0),
                 pal.accent,
                 Align2::LEFT_CENTER,
                 None,
                 None,
             );
-            let rail_rect = Rect::from_min_size(pos2(left, 304.0), vec2(right - left, 4.0));
+            let rail_rect = Rect::from_min_size(
+                pos2(left, percent_top + 60.0 + 36.0),
+                vec2(right - left, 4.0),
+            );
             rail::paint(
                 ui.painter(),
                 rail_rect,
@@ -322,13 +322,16 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             );
         }
         SetupStage::Done => {
-            let icon_center = pos2(left + 20.0, 140.0);
+            let top = header_bottom + 44.0;
+            let icon_center = pos2(left + 20.0, top + 18.0);
+            ui.painter()
+                .circle_filled(icon_center, 20.0, blend(pal.surface, pal.success, 0.16));
             ui.painter()
                 .circle_stroke(icon_center, 20.0, Stroke::new(1.5, pal.success));
             let check_rect = Rect::from_center_size(icon_center, vec2(20.0, 20.0));
             icons::paint(ui.painter(), Icon::Check, check_rect, pal.success);
 
-            let title_rect = Rect::from_min_max(pos2(left + 52.0, 122.0), pos2(right, 158.0));
+            let title_rect = Rect::from_min_max(pos2(left + 52.0, top), pos2(right, top + 36.0));
             text_node(
                 ui,
                 title_rect,
@@ -340,7 +343,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 None,
             );
             let path_text = state.install_dir.display().to_string();
-            let path_rect = Rect::from_min_max(pos2(left, 176.0), pos2(right, 198.0));
+            let path_rect = Rect::from_min_max(pos2(left, top + 54.0), pos2(right, top + 76.0));
             text_node(
                 ui,
                 path_rect,
@@ -351,7 +354,8 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 Some(path_rect.width()),
                 Some(&path_text),
             );
-            let checkbox_rect = Rect::from_min_size(pos2(left, 220.0), vec2(right - left, 40.0));
+            let checkbox_rect =
+                Rect::from_min_size(pos2(left, top + 96.0), vec2(right - left, 40.0));
             checkbox_row(
                 ui,
                 checkbox_rect,
@@ -363,7 +367,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             if let Some(notice) = &state.association_notice {
                 wrapped_node(
                     ui,
-                    pos2(left, 270.0),
+                    pos2(left, top + 144.0),
                     right - left,
                     notice,
                     theme::font(FontWeight::Regular, 13.0),
@@ -384,9 +388,17 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             }
         }
         SetupStage::Failed(message) => {
-            let icon_rect = Rect::from_center_size(pos2(left + 10.0, 140.0), vec2(20.0, 20.0));
-            icons::paint(ui.painter(), Icon::Alert, icon_rect, pal.danger);
-            let title_rect = Rect::from_min_max(pos2(left + 36.0, 122.0), pos2(right, 158.0));
+            let top = header_bottom + 44.0;
+            let icon_center = pos2(left + 10.0, top + 18.0);
+            ui.painter()
+                .circle_filled(icon_center, 18.0, blend(pal.surface, pal.danger, 0.16));
+            icons::paint(
+                ui.painter(),
+                Icon::Alert,
+                Rect::from_center_size(icon_center, vec2(18.0, 18.0)),
+                pal.danger,
+            );
+            let title_rect = Rect::from_min_max(pos2(left + 40.0, top), pos2(right, top + 36.0));
             text_node(
                 ui,
                 title_rect,
@@ -402,7 +414,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             let msg_h = wrapped_height(ui, message, msg_font.clone(), max_width);
             wrapped_node(
                 ui,
-                pos2(left, 180.0),
+                pos2(left, top + 60.0),
                 max_width,
                 message,
                 msg_font,
@@ -457,7 +469,7 @@ mod tests {
     fn harness(state: SetupState) -> Harness<'static, TestState> {
         Harness::<TestState>::builder()
             .with_size(egui::vec2(720.0, 520.0))
-            .with_context_setup(|ctx| theme::install_fonts(ctx))
+            .with_context_setup(theme::install_fonts)
             .build_ui_state(
                 |ui, st: &mut TestState| {
                     egui::CentralPanel::default()

@@ -133,7 +133,7 @@ pub fn sanitize_folder_name(raw: &str) -> String {
             .chars()
             .take(80)
             .collect::<String>()
-            .trim_end_matches(|c| c == ' ' || c == '.')
+            .trim_end_matches([' ', '.'])
             .to_owned();
         if name.is_empty() {
             name = "torrent".to_owned();
