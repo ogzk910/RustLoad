@@ -53,6 +53,7 @@ pub struct RustLoadApp {
     tray: Option<Tray>,
     ui_hidden: Arc<AtomicBool>,
     quit_requested: Arc<AtomicBool>,
+    background_hidden: bool,
     ui: UiState,
     data_dir: PathBuf,
     config: Config,
@@ -87,6 +88,7 @@ impl RustLoadApp {
             tray,
             ui_hidden,
             quit_requested,
+            background_hidden: false,
             ui: UiState::new(snapshot, theme),
             data_dir,
             config,
@@ -228,8 +230,27 @@ impl RustLoadApp {
     }
 }
 
+fn viewport_background(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        viewport.minimized.unwrap_or(false) || viewport.occluded.unwrap_or(false)
+    })
+}
+
 impl eframe::App for RustLoadApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let background = viewport_background(ctx);
+        if background != self.background_hidden {
+            self.background_hidden = background;
+            if background {
+                self.ui_hidden.store(true, Ordering::Relaxed);
+                self.handle.send(EngineCommand::SetUiHidden(true));
+            } else {
+                self.ui_hidden.store(false, Ordering::Relaxed);
+                self.handle.send(EngineCommand::SetUiHidden(false));
+                ctx.request_repaint();
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             let snapshot = self.handle.snapshot();
             let decision = close_decision(
@@ -247,8 +268,15 @@ impl eframe::App for RustLoadApp {
         let ctx = ui.ctx().clone();
         let snapshot = self.handle.snapshot();
         self.ui.snapshot = snapshot;
-        self.ui
-            .record_speed_sample(self.ui.snapshot.total_speed_bps(), Instant::now());
+        let background = viewport_background(&ctx)
+            || self.background_hidden
+            || self.ui_hidden.load(Ordering::Relaxed);
+        self.ui.background = background;
+        self.ui.record_speed_sample(
+            self.ui.snapshot.total_speed_bps(),
+            Instant::now(),
+            background,
+        );
         if self.ui.snapshot.wake_seq != self.last_wake_seq {
             self.last_wake_seq = self.ui.snapshot.wake_seq;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);

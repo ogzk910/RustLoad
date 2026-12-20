@@ -25,8 +25,9 @@ const ROW_H: f32 = 136.0;
 const ROW_RADIUS: u8 = 16;
 const ICON_BTN: f32 = 36.0;
 const RIGHT_BLOCK: f32 = 208.0;
-const SPEED_SAMPLES: usize = 120;
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+const SPEED_SAMPLES: usize = 240;
+const SAMPLE_INTERVAL_VISIBLE: Duration = Duration::from_millis(250);
+const SAMPLE_INTERVAL_BACKGROUND: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -56,6 +57,9 @@ pub struct UiState {
     pub local_banner: Option<Banner>,
     pub installed_theme: Option<ThemeMode>,
     pub speed_samples: VecDeque<u64>,
+    /// Window minimized, covered or hidden in tray: use coarser sampling and
+    /// skip spline subdivision to keep background CPU and GPU work low.
+    pub background: bool,
     last_sample_at: Option<Instant>,
 }
 
@@ -68,13 +72,19 @@ impl UiState {
             local_banner: None,
             installed_theme: None,
             speed_samples: VecDeque::new(),
+            background: false,
             last_sample_at: None,
         }
     }
 
-    pub fn record_speed_sample(&mut self, speed_bps: u64, now: Instant) {
+    pub fn record_speed_sample(&mut self, speed_bps: u64, now: Instant, background: bool) {
+        let interval = if background {
+            SAMPLE_INTERVAL_BACKGROUND
+        } else {
+            SAMPLE_INTERVAL_VISIBLE
+        };
         if let Some(last) = self.last_sample_at
-            && now.saturating_duration_since(last) < SAMPLE_INTERVAL
+            && now.saturating_duration_since(last) < interval
         {
             return;
         }
@@ -849,6 +859,7 @@ fn draw_shell(
             content_rect,
             &state.snapshot,
             &state.speed_samples,
+            !state.background,
             highlight.as_deref(),
             pal,
             actions,
@@ -1003,7 +1014,62 @@ fn draw_empty(ui: &mut Ui, content: Rect, pal: &Palette, actions: &mut Vec<UiAct
     );
 }
 
-fn draw_sparkline(painter: &egui::Painter, rect: Rect, samples: &VecDeque<u64>, pal: &Palette) {
+/// Monotone cubic (PCHIP) interpolation of equally spaced normalized values.
+/// Keeps the curve smooth without overshooting speed spikes or going below zero.
+fn smooth_curve(values: &[f32], out_count: usize) -> Vec<f32> {
+    let n = values.len();
+    if n < 2 || out_count < 2 {
+        return values.to_vec();
+    }
+    let mut slopes = Vec::with_capacity(n - 1);
+    for pair in values.windows(2) {
+        slopes.push(pair[1] - pair[0]);
+    }
+    let mut tangents = vec![0.0_f32; n];
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for i in 1..n - 1 {
+        let a = slopes[i - 1];
+        let b = slopes[i];
+        if a * b <= 0.0 {
+            tangents[i] = 0.0;
+        } else {
+            let mut tangent = 0.5 * (a + b);
+            let limit = 3.0 * a.abs().min(b.abs());
+            if tangent.abs() > limit {
+                tangent = limit.copysign(tangent);
+            }
+            tangents[i] = tangent;
+        }
+    }
+    let last = (n - 1) as f32;
+    let mut out = Vec::with_capacity(out_count);
+    for i in 0..out_count {
+        let position = last * i as f32 / (out_count - 1) as f32;
+        let segment = (position.floor() as usize).min(n - 2);
+        let t = position - segment as f32;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let p0 = values[segment];
+        let p1 = values[segment + 1];
+        let m0 = tangents[segment];
+        let m1 = tangents[segment + 1];
+        let value = (2.0 * t3 - 3.0 * t2 + 1.0) * p0
+            + (t3 - 2.0 * t2 + t) * m0
+            + (-2.0 * t3 + 3.0 * t2) * p1
+            + (t3 - t2) * m1;
+        out.push(value.clamp(0.0, 1.0));
+    }
+    out
+}
+
+fn draw_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    samples: &VecDeque<u64>,
+    pal: &Palette,
+    smooth: bool,
+) {
     if rect.width() <= 2.0 || rect.height() <= 2.0 {
         return;
     }
@@ -1017,32 +1083,53 @@ fn draw_sparkline(painter: &egui::Painter, rect: Rect, samples: &VecDeque<u64>, 
         return;
     }
     let max = samples.iter().copied().max().unwrap_or(0).max(1) as f64;
-    let count = samples.len();
-    let points: Vec<Pos2> = samples
+    let normalized: Vec<f32> = samples
         .iter()
-        .enumerate()
-        .map(|(i, &value)| {
-            let x = if count <= 1 {
-                rect.right()
-            } else {
-                rect.left() + rect.width() * i as f32 / (count - 1) as f32
-            };
-            let ratio = ((value as f64) / max).clamp(0.0, 1.0) as f32;
-            pos2(x, bottom - ratio * (rect.height() - 4.0))
-        })
+        .map(|&value| ((value as f64) / max).clamp(0.0, 1.0) as f32)
         .collect();
+    let height = rect.height() - 4.0;
+    let points: Vec<Pos2> = if normalized.len() == 1 {
+        vec![pos2(rect.right(), bottom - normalized[0] * height)]
+    } else if smooth {
+        // Sample the curve once per logical pixel: resolution is independent of
+        // how many samples were collected, so cost stays tiny at 4 Hz.
+        let out_count = (rect.width().ceil() as usize).clamp(2, 320);
+        let curve = smooth_curve(&normalized, out_count);
+        curve
+            .iter()
+            .enumerate()
+            .map(|(i, &ratio)| {
+                let x = rect.left() + rect.width() * i as f32 / (out_count - 1) as f32;
+                pos2(x, bottom - ratio * height)
+            })
+            .collect()
+    } else {
+        let count = normalized.len();
+        normalized
+            .iter()
+            .enumerate()
+            .map(|(i, &ratio)| {
+                let x = rect.left() + rect.width() * i as f32 / (count - 1) as f32;
+                pos2(x, bottom - ratio * height)
+            })
+            .collect()
+    };
 
-    let fill = alpha(pal.accent, 30);
-    for pair in points.windows(2) {
-        let quad = vec![
-            pair[0],
-            pair[1],
-            pos2(pair[1].x, bottom),
-            pos2(pair[0].x, bottom),
-        ];
-        painter.add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
-    }
     if points.len() >= 2 {
+        // One triangle strip for the fill is much cheaper than a polygon shape
+        // per sample interval.
+        let fill = alpha(pal.accent, 30);
+        let mut mesh = egui::Mesh::default();
+        for point in &points {
+            mesh.colored_vertex(pos2(point.x, bottom), fill);
+            mesh.colored_vertex(*point, fill);
+        }
+        for i in 0..points.len() - 1 {
+            let base = (i * 2) as u32;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+        painter.add(egui::Shape::mesh(mesh));
         painter.add(egui::Shape::line(
             points.clone(),
             Stroke::new(1.8, pal.accent),
@@ -1059,6 +1146,7 @@ fn draw_speed_console(
     rect: Rect,
     snapshot: &EngineSnapshot,
     history: &VecDeque<u64>,
+    smooth_chart: bool,
     pal: &Palette,
 ) {
     ui.painter().rect(
@@ -1145,7 +1233,7 @@ fn draw_speed_console(
         pos2(inner.right() - chart_w, rect.top() + 44.0),
         pos2(inner.right(), rect.top() + 86.0),
     );
-    draw_sparkline(ui.painter(), chart_rect, history, pal);
+    draw_sparkline(ui.painter(), chart_rect, history, pal, smooth_chart);
 }
 
 fn painter_text_node(
@@ -1175,6 +1263,7 @@ fn draw_list(
     content: Rect,
     snapshot: &EngineSnapshot,
     history: &VecDeque<u64>,
+    smooth_chart: bool,
     highlight: Option<&str>,
     pal: &Palette,
     actions: &mut Vec<UiAction>,
@@ -1185,7 +1274,7 @@ fn draw_list(
         pos2(content.left(), content.top()),
         pos2(content.right(), content.top() + console_h),
     );
-    draw_speed_console(ui, console_rect, snapshot, history, pal);
+    draw_speed_console(ui, console_rect, snapshot, history, smooth_chart, pal);
 
     let scroll_rect = Rect::from_min_max(
         pos2(content.left(), console_rect.bottom() + 12.0),
@@ -1909,6 +1998,51 @@ mod tests {
         )
     }
 
+    fn sample_speed_history() -> VecDeque<u64> {
+        let mib = 1024.0 * 1024.0;
+        (0..160)
+            .map(|i| {
+                let t = i as f64;
+                let speed = 21.5
+                    + 4.2 * (t * 0.19).sin()
+                    + 2.1 * (t * 0.07 + 1.0).sin()
+                    + 0.6 * ((i % 13) as f64 / 13.0);
+                (speed.max(0.5) * mib) as u64
+            })
+            .collect()
+    }
+
+    #[test]
+    fn speed_sampling_adapts_to_background() {
+        let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
+        let start = Instant::now();
+        state.record_speed_sample(100, start, false);
+        state.record_speed_sample(200, start + Duration::from_millis(200), false);
+        assert_eq!(state.speed_samples.len(), 1);
+        state.record_speed_sample(200, start + Duration::from_millis(250), false);
+        assert_eq!(state.speed_samples.len(), 2);
+
+        state.background = true;
+        state.record_speed_sample(300, start + Duration::from_millis(500), true);
+        assert_eq!(state.speed_samples.len(), 2);
+        state.record_speed_sample(300, start + Duration::from_millis(1250), true);
+        assert_eq!(state.speed_samples.len(), 3);
+    }
+
+    #[test]
+    fn smooth_curve_is_bounded_and_hits_endpoints() {
+        let values = [0.0_f32, 0.9, 0.2, 0.75, 0.5, 1.0];
+        let curve = smooth_curve(&values, 300);
+        assert_eq!(curve.len(), 300);
+        assert!((curve[0] - 0.0).abs() < 1e-4);
+        assert!((curve[299] - 1.0).abs() < 1e-4);
+        assert!(
+            curve
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+    }
+
     fn sample_rows() -> Vec<TorrentView> {
         let gb = 1024 * 1024 * 1024u64;
         vec![
@@ -2214,18 +2348,16 @@ mod tests {
                 None,
             ),
         ];
-        let mut h = harness(
-            UiState::new(base_snapshot(list_rows.clone()), ThemeMode::Dark),
-            (1000.0, 680.0),
-        );
+        let mut dark_state = UiState::new(base_snapshot(list_rows.clone()), ThemeMode::Dark);
+        dark_state.speed_samples = sample_speed_history();
+        let mut h = harness(dark_state, (1000.0, 680.0));
         h.run();
         h.snapshot("app-list-dark");
         results.extend_harness(&mut h);
 
-        let mut h = harness(
-            UiState::new(base_snapshot(list_rows), ThemeMode::Light),
-            (1000.0, 680.0),
-        );
+        let mut light_state = UiState::new(base_snapshot(list_rows), ThemeMode::Light);
+        light_state.speed_samples = sample_speed_history();
+        let mut h = harness(light_state, (1000.0, 680.0));
         h.run();
         h.snapshot("app-list-light");
         results.extend_harness(&mut h);

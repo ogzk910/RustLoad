@@ -288,10 +288,11 @@ fn tick_delay(has_session: bool, active: bool, ui_hidden: bool) -> Duration {
         // No periodic wakeups while idle: every command publishes immediately.
         Duration::from_secs(60)
     } else if ui_hidden {
+        // Minimized, covered or in tray: coarse 1 Hz updates.
         Duration::from_millis(1000)
     } else {
-        // 2 Hz matches the speed chart sample interval and halves UI/GPU work.
-        Duration::from_millis(500)
+        // Visible: 4 Hz feeds the smooth speed curve.
+        Duration::from_millis(250)
     }
 }
 
@@ -1601,7 +1602,7 @@ mod tests {
         assert_eq!(tick_delay(true, false, false), Duration::from_secs(60));
         assert_eq!(tick_delay(true, false, true), Duration::from_secs(60));
         assert_eq!(tick_delay(false, true, false), Duration::from_secs(60));
-        assert_eq!(tick_delay(true, true, false), Duration::from_millis(500));
+        assert_eq!(tick_delay(true, true, false), Duration::from_millis(250));
         assert_eq!(tick_delay(true, true, true), Duration::from_millis(1000));
     }
 

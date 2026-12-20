@@ -4,6 +4,7 @@ $classesRoot = if ($env:RUSTLOAD_TEST_CLASSES_ROOT) { $env:RUSTLOAD_TEST_CLASSES
 $uninstallKey = if ($env:RUSTLOAD_TEST_UNINSTALL_KEY) { $env:RUSTLOAD_TEST_UNINSTALL_KEY } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad' }
 $shortcut = if ($env:RUSTLOAD_TEST_SHORTCUT) { $env:RUSTLOAD_TEST_SHORTCUT } else { Join-Path ([Environment]::GetFolderPath('Programs')) 'RustLoad.lnk' }
 $desktopShortcut = if ($env:RUSTLOAD_TEST_DESKTOP_SHORTCUT) { $env:RUSTLOAD_TEST_DESKTOP_SHORTCUT } else { Join-Path ([Environment]::GetFolderPath('Desktop')) 'RustLoad.lnk' }
+$appPathsKey = if ($env:RUSTLOAD_TEST_APP_PATHS) { $env:RUSTLOAD_TEST_APP_PATHS } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\rustload.exe' }
 
 if (-not $env:RUSTLOAD_TEST_SKIP_STOP_PROCESS) {
     Get-Process -Name 'rustload' -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -46,6 +47,21 @@ if (Test-Path -LiteralPath $torrentKey) {
 
 if (Test-Path -LiteralPath $uninstallKey) {
     Remove-Item -LiteralPath $uninstallKey -Recurse -Force
+}
+
+$applicationKey = "$classesRoot\Applications\rustload.exe"
+if (Test-Path -LiteralPath $applicationKey) {
+    Remove-Item -LiteralPath $applicationKey -Recurse -Force
+}
+$applicationsKey = "$classesRoot\Applications"
+if (Test-Path -LiteralPath $applicationsKey) {
+    $applications = Get-Item -LiteralPath $applicationsKey -ErrorAction SilentlyContinue
+    if ($applications -and $applications.ValueCount -eq 0 -and $applications.SubKeyCount -eq 0) {
+        Remove-Item -LiteralPath $applicationsKey -Force
+    }
+}
+if (Test-Path -LiteralPath $appPathsKey) {
+    Remove-Item -LiteralPath $appPathsKey -Recurse -Force
 }
 
 foreach ($name in @('rustload.exe', 'rustload.exe.new', 'uninstall.ps1')) {

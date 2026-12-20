@@ -59,6 +59,7 @@ pub struct InstallLayout {
     pub desktop_shortcut_path: PathBuf,
     pub classes_root: String,
     pub uninstall_key: String,
+    pub app_paths_key: String,
 }
 
 impl InstallLayout {
@@ -69,6 +70,8 @@ impl InstallLayout {
             desktop_shortcut_path: desktop_dir().join("RustLoad.lnk"),
             classes_root: "Software\\Classes".to_owned(),
             uninstall_key: "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RustLoad"
+                .to_owned(),
+            app_paths_key: "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\rustload.exe"
                 .to_owned(),
         }
     }
@@ -85,6 +88,7 @@ impl InstallLayout {
             desktop_shortcut_path: desktop_shortcut_path.to_path_buf(),
             classes_root: format!("{registry_prefix}\\Classes"),
             uninstall_key: format!("{registry_prefix}\\Uninstall"),
+            app_paths_key: format!("{registry_prefix}\\AppPaths\\rustload.exe"),
         }
     }
 }
@@ -156,7 +160,7 @@ fn create_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("не удалось создать {}", parent.display()))?;
     }
-    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:RUSTLOAD_LNK_PATH); $s.TargetPath=$env:RUSTLOAD_LNK_TARGET; $s.WorkingDirectory=Split-Path -Path $env:RUSTLOAD_LNK_TARGET; $s.Description='RustLoad'; $s.Save()";
+    let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:RUSTLOAD_LNK_PATH); $s.TargetPath=$env:RUSTLOAD_LNK_TARGET; $s.WorkingDirectory=Split-Path -Path $env:RUSTLOAD_LNK_TARGET; $s.Description='RustLoad'; $s.IconLocation=\"$env:RUSTLOAD_LNK_TARGET,0\"; $s.Save()";
     let status = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -518,15 +522,19 @@ fn install_app_inner(
     let reg = hkcu();
     let torrent_path = format!("{}\\.torrent", layout.classes_root);
     let progid_path = format!("{}\\RustLoad.Torrent", layout.classes_root);
+    let application_key = format!("{}\\Applications\\rustload.exe", layout.classes_root);
     let torrent_backup = backup_key(&reg, &torrent_path);
     let progid_backup = backup_key(&reg, &progid_path);
     let uninstall_backup = backup_key(&reg, &layout.uninstall_key);
+    let app_paths_backup = backup_key(&reg, &layout.app_paths_key);
+    let application_backup = backup_key(&reg, &application_key);
     let start_shortcut_backup = fs::read(&layout.shortcut_path).ok();
     let desktop_shortcut_backup = fs::read(&layout.desktop_shortcut_path).ok();
     let mut start_shortcut_attempted = false;
     let mut desktop_shortcut_attempted = false;
     let mut association_attempted = false;
     let mut uninstall_attempted = false;
+    let mut registration_attempted = false;
 
     let result = (|| -> Result<()> {
         if request.start_menu_shortcut || request.desktop_shortcut {
@@ -554,6 +562,7 @@ fn install_app_inner(
             set_open_with_progid(&reg, &torrent_path)?;
             let exe_str = target_exe.to_string_lossy();
             set_default(&reg, &progid_path, "Торрент-файл RustLoad")?;
+            set_string(&reg, &progid_path, "FriendlyAppName", "RustLoad")?;
             set_default(
                 &reg,
                 &format!("{progid_path}\\DefaultIcon"),
@@ -604,6 +613,32 @@ fn install_app_inner(
             .div_ceil(1024)
             .max(1) as u32;
         key.set_value("EstimatedSize", &estimated_kb)?;
+
+        // Register the app as a real Win32 application so Windows Search,
+        // Run and Open With can find it, not only the .torrent ProgID.
+        registration_attempted = true;
+        set_default(&reg, &layout.app_paths_key, &exe_str)?;
+        set_string(&reg, &layout.app_paths_key, "Path", &install_str)?;
+        set_string(&reg, &application_key, "FriendlyAppName", "RustLoad")?;
+        set_default(
+            &reg,
+            &format!("{application_key}\\shell\\open\\command"),
+            &format!("\"{exe_str}\" \"%1\""),
+        )?;
+        set_default(
+            &reg,
+            &format!("{application_key}\\DefaultIcon"),
+            &format!("\"{exe_str}\",0"),
+        )?;
+        if request.associate {
+            set_string(&reg, &application_key, "ApplicationCompany", "RustLoad")?;
+            set_string(&reg, &application_key, "ApplicationName", "RustLoad")?;
+            let (supported, _) = reg
+                .create_subkey(format!("{application_key}\\SupportedTypes"))
+                .with_context(|| format!("не удалось открыть ключ реестра {application_key}"))?;
+            supported.set_value(".torrent", &"")?;
+        }
+
         progress(1.0, InstallStep::UninstallEntry);
         if fail_after == Some(InstallStep::UninstallEntry) {
             bail!("injected failure after uninstall entry");
@@ -630,6 +665,10 @@ fn install_app_inner(
         }
         if uninstall_attempted {
             restore_key(&reg, &layout.uninstall_key, &uninstall_backup);
+        }
+        if registration_attempted {
+            restore_key(&reg, &layout.app_paths_key, &app_paths_backup);
+            restore_key(&reg, &application_key, &application_backup);
         }
         return Err(err);
     }
@@ -754,6 +793,47 @@ mod tests {
             "{uninstall_string}"
         );
 
+        let app_paths = hkcu.open_subkey(&layout.app_paths_key).unwrap();
+        assert_eq!(
+            app_paths.get_value::<String, _>("").unwrap(),
+            install_dir.join("rustload.exe").to_string_lossy()
+        );
+        assert_eq!(
+            app_paths.get_value::<String, _>("Path").unwrap(),
+            install_dir.to_string_lossy()
+        );
+        let application = hkcu
+            .open_subkey(format!(
+                "{}\\Classes\\Applications\\rustload.exe",
+                reg.prefix
+            ))
+            .unwrap();
+        assert_eq!(
+            application
+                .get_value::<String, _>("FriendlyAppName")
+                .unwrap(),
+            "RustLoad"
+        );
+        let app_command: String = hkcu
+            .open_subkey(format!(
+                "{}\\Classes\\Applications\\rustload.exe\\shell\\open\\command",
+                reg.prefix
+            ))
+            .unwrap()
+            .get_value("")
+            .unwrap();
+        assert!(app_command.contains("rustload.exe"), "{app_command}");
+        assert!(app_command.contains("\"%1\""), "{app_command}");
+        assert!(
+            hkcu.open_subkey(format!(
+                "{}\\Classes\\Applications\\rustload.exe\\SupportedTypes",
+                reg.prefix
+            ))
+            .unwrap()
+            .get_raw_value(".torrent")
+            .is_ok()
+        );
+
         assert!(!events.is_empty());
         assert_eq!(events.first().unwrap().0, 0.0);
         assert_eq!(events.last().unwrap().0, 1.0);
@@ -809,6 +889,34 @@ mod tests {
         assert!(
             hkcu.open_subkey(format!("{}\\Classes\\.torrent", reg.prefix))
                 .is_err()
+        );
+        assert!(
+            hkcu.open_subkey(format!("{}\\Classes\\RustLoad.Torrent", reg.prefix))
+                .is_err()
+        );
+        let application = hkcu
+            .open_subkey(format!(
+                "{}\\Classes\\Applications\\rustload.exe",
+                reg.prefix
+            ))
+            .unwrap();
+        assert_eq!(
+            application
+                .get_value::<String, _>("FriendlyAppName")
+                .unwrap(),
+            "RustLoad"
+        );
+        assert!(
+            hkcu.open_subkey(format!(
+                "{}\\Classes\\Applications\\rustload.exe\\SupportedTypes",
+                reg.prefix
+            ))
+            .is_err()
+        );
+        let app_paths = hkcu.open_subkey(&layout.app_paths_key).unwrap();
+        assert_eq!(
+            app_paths.get_value::<String, _>("").unwrap(),
+            install_dir.join("rustload.exe").to_string_lossy()
         );
         assert!(install_dir.join("rustload.exe").is_file());
         assert!(shortcut.is_file());
@@ -952,6 +1060,15 @@ mod tests {
             .create_subkey(format!("{}\\Uninstall", reg.prefix))
             .unwrap();
         uninstall.set_value("DisplayName", &"RustLoad").unwrap();
+        let app_paths_key = format!("{}\\AppPaths\\rustload.exe", reg.prefix);
+        let (app_paths, _) = hkcu.create_subkey(&app_paths_key).unwrap();
+        app_paths.set_value("", &"C:\\old\\rustload.exe").unwrap();
+        let (application, _) = hkcu
+            .create_subkey(format!("{classes}\\Applications\\rustload.exe"))
+            .unwrap();
+        application
+            .set_value("FriendlyAppName", &"RustLoad")
+            .unwrap();
 
         let status = std::process::Command::new("powershell.exe")
             .args([
@@ -970,6 +1087,10 @@ mod tests {
             )
             .env("RUSTLOAD_TEST_SHORTCUT", &shortcut)
             .env("RUSTLOAD_TEST_DESKTOP_SHORTCUT", &desktop_shortcut)
+            .env(
+                "RUSTLOAD_TEST_APP_PATHS",
+                format!(r"HKCU:\{}\AppPaths\rustload.exe", reg.prefix),
+            )
             .status()
             .unwrap();
         assert!(status.success());
@@ -1021,6 +1142,11 @@ mod tests {
                 .get_value::<String, _>("SomeOther.Torrent")
                 .is_ok()
         );
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\Applications\\rustload.exe"))
+                .is_err()
+        );
+        assert!(hkcu.open_subkey(&app_paths_key).is_err());
     }
 
     #[test]
@@ -1048,6 +1174,14 @@ mod tests {
             .set_value("DisplayName", &"Old RustLoad")
             .unwrap();
         old_uninstall.set_value("OldValue", &"keep").unwrap();
+        let old_paths_key = format!("{}\\AppPaths\\rustload.exe", reg.prefix);
+        let (old_paths, _) = hkcu.create_subkey(&old_paths_key).unwrap();
+        old_paths.set_value("", &"C:\\old\\rustload.exe").unwrap();
+        let old_app_key = format!("{}\\Applications\\rustload.exe", classes);
+        let (old_app, _) = hkcu.create_subkey(old_app_key.as_str()).unwrap();
+        old_app
+            .set_value("FriendlyAppName", &"Old RustLoad")
+            .unwrap();
 
         let err = install_app_inner(
             b"new payload",
@@ -1098,6 +1232,20 @@ mod tests {
         assert_eq!(
             uninstall.get_value::<String, _>("OldValue").unwrap(),
             "keep"
+        );
+        assert_eq!(
+            hkcu.open_subkey(&old_paths_key)
+                .unwrap()
+                .get_value::<String, _>("")
+                .unwrap(),
+            "C:\\old\\rustload.exe"
+        );
+        assert_eq!(
+            hkcu.open_subkey(old_app_key.as_str())
+                .unwrap()
+                .get_value::<String, _>("FriendlyAppName")
+                .unwrap(),
+            "Old RustLoad"
         );
     }
 
@@ -1237,6 +1385,17 @@ mod tests {
             hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad")
                 .is_ok()
         );
+        assert_eq!(
+            hkcu.open_subkey(&layout.app_paths_key)
+                .unwrap()
+                .get_value::<String, _>("")
+                .unwrap(),
+            install_dir.join("rustload.exe").to_string_lossy()
+        );
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\Applications\\rustload.exe"))
+                .is_ok()
+        );
         assert_eq!(steps.last(), Some(&InstallStep::UninstallEntry));
 
         let script = install_dir.join("uninstall.ps1");
@@ -1274,6 +1433,11 @@ mod tests {
         );
         assert!(
             hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad")
+                .is_err()
+        );
+        assert!(hkcu.open_subkey(&layout.app_paths_key).is_err());
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\Applications\\rustload.exe"))
                 .is_err()
         );
         assert!(
