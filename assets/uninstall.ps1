@@ -3,14 +3,17 @@ $installDir = $PSScriptRoot
 $classesRoot = if ($env:RUSTLOAD_TEST_CLASSES_ROOT) { $env:RUSTLOAD_TEST_CLASSES_ROOT } else { 'HKCU:\Software\Classes' }
 $uninstallKey = if ($env:RUSTLOAD_TEST_UNINSTALL_KEY) { $env:RUSTLOAD_TEST_UNINSTALL_KEY } else { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad' }
 $shortcut = if ($env:RUSTLOAD_TEST_SHORTCUT) { $env:RUSTLOAD_TEST_SHORTCUT } else { Join-Path ([Environment]::GetFolderPath('Programs')) 'RustLoad.lnk' }
+$desktopShortcut = if ($env:RUSTLOAD_TEST_DESKTOP_SHORTCUT) { $env:RUSTLOAD_TEST_DESKTOP_SHORTCUT } else { Join-Path ([Environment]::GetFolderPath('Desktop')) 'RustLoad.lnk' }
 
 if (-not $env:RUSTLOAD_TEST_SKIP_STOP_PROCESS) {
     Get-Process -Name 'rustload' -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 400
 }
 
-if (Test-Path -LiteralPath $shortcut) {
-    Remove-Item -LiteralPath $shortcut -Force
+foreach ($lnk in @($shortcut, $desktopShortcut)) {
+    if (Test-Path -LiteralPath $lnk) {
+        Remove-Item -LiteralPath $lnk -Force
+    }
 }
 
 $torrentKey = "$classesRoot\.torrent"

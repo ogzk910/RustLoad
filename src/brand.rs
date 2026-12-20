@@ -1,8 +1,8 @@
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
-pub const MARK_INK: Color32 = Color32::from_rgb(0x0D, 0x15, 0x18);
-pub const MARK_ICE: Color32 = Color32::from_rgb(0xF2, 0xF7, 0xF6);
-pub const MARK_EMBER: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x59);
+pub const MARK_INK: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
+pub const MARK_ICE: Color32 = Color32::from_rgb(0xF5, 0xF5, 0xF5);
+pub const MARK_EMBER: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x36);
 
 fn mapper(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
     let scale = rect.width().min(rect.height()) / 32.0;

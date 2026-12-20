@@ -12,11 +12,12 @@ use eframe::egui;
 use rustload::app::theme_from_choice;
 use rustload::install::{
     InstallLayout, InstallRequest, InstallStep, association_user_choice_conflict,
-    default_install_dir, install_app,
+    default_install_dir, detect_installed, install_app, run_uninstall_script, uninstall_survey_url,
 };
 use rustload::payload::{pack_files, read_embedded_payload};
 use rustload::setup_ui::{SetupAction, SetupStage, SetupState, draw_setup};
 use rustload::store::system_theme;
+use rustload::tray::open_url;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,6 +53,17 @@ enum InstallEvent {
     Progress { fraction: f32, step: InstallStep },
     Done,
     Failed(String),
+    Uninstalled,
+    UninstallFailed(String),
+}
+
+fn first_line(text: &str, fallback: &str) -> String {
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 struct SetupApp {
@@ -92,6 +104,8 @@ impl SetupApp {
         self.events_rx = Some(rx);
         let install_dir = self.state.install_dir.clone();
         let associate = self.state.associate;
+        let desktop_shortcut = self.state.desktop_shortcut;
+        let start_menu_shortcut = self.state.start_menu_shortcut;
         let ctx_progress = ctx.clone();
         let ctx_done = ctx.clone();
         let progress_tx = tx.clone();
@@ -102,6 +116,8 @@ impl SetupApp {
                     install_dir,
                     app_version: env!("CARGO_PKG_VERSION").to_owned(),
                     associate,
+                    desktop_shortcut,
+                    start_menu_shortcut,
                 };
                 let layout = InstallLayout::system(&request.install_dir);
                 let result = install_app(&payload, &request, &layout, &mut |fraction, step| {
@@ -110,16 +126,10 @@ impl SetupApp {
                 });
                 let event = match result {
                     Ok(()) => InstallEvent::Done,
-                    Err(err) => {
-                        let text = format!("{err:#}");
-                        let first = text
-                            .lines()
-                            .next()
-                            .unwrap_or("Не удалось установить RustLoad")
-                            .trim()
-                            .to_owned();
-                        InstallEvent::Failed(first)
-                    }
+                    Err(err) => InstallEvent::Failed(first_line(
+                        &format!("{err:#}"),
+                        "Не удалось установить RustLoad",
+                    )),
                 };
                 let _ = tx.send(event);
                 ctx_done.request_repaint();
@@ -133,7 +143,38 @@ impl SetupApp {
         }
     }
 
-    fn poll_events(&mut self) {
+    fn start_uninstall(&mut self, ctx: &egui::Context) {
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.state.stage = SetupStage::Uninstalling;
+        let (tx, rx) = mpsc::channel();
+        self.events_rx = Some(rx);
+        let install_dir = self.state.install_dir.clone();
+        let ctx_done = ctx.clone();
+        let handle = thread::Builder::new()
+            .name("rustload-uninstall".to_owned())
+            .spawn(move || {
+                let event = match run_uninstall_script(&install_dir) {
+                    Ok(()) => InstallEvent::Uninstalled,
+                    Err(err) => InstallEvent::UninstallFailed(first_line(
+                        &format!("{err:#}"),
+                        "Не удалось удалить RustLoad. Закройте приложение и повторите",
+                    )),
+                };
+                let _ = tx.send(event);
+                ctx_done.request_repaint();
+            });
+        match handle {
+            Ok(handle) => self.worker = Some(handle),
+            Err(err) => {
+                self.state.stage =
+                    SetupStage::UninstallFailed(format!("Не удалось запустить удаление: {err}"));
+            }
+        }
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
         let mut finished = false;
         if let Some(rx) = &self.events_rx {
             loop {
@@ -156,6 +197,17 @@ impl SetupApp {
                         self.state.stage = SetupStage::Failed(message);
                         finished = true;
                     }
+                    Ok(InstallEvent::Uninstalled) => {
+                        self.state.stage = SetupStage::Uninstalled;
+                        if let Some(url) = uninstall_survey_url() {
+                            open_url(url);
+                        }
+                        finished = true;
+                    }
+                    Ok(InstallEvent::UninstallFailed(message)) => {
+                        self.state.stage = SetupStage::UninstallFailed(message);
+                        finished = true;
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         finished = true;
@@ -167,17 +219,31 @@ impl SetupApp {
         if finished {
             self.events_rx = None;
         }
+        if self.state.stage == SetupStage::Done && self.state.launch {
+            self.state.launch = false;
+            let exe = self.state.install_dir.join("rustload.exe");
+            match Command::new(&exe).spawn() {
+                Ok(_) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.state.launch = true;
+                    self.state.stage =
+                        SetupStage::Failed(format!("Не удалось запустить RustLoad: {err}"));
+                }
+            }
+        }
     }
 }
 
 impl eframe::App for SetupApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_events();
+        let ctx = ui.ctx().clone();
+        self.poll_events(&ctx);
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| draw_setup(ui, &mut self.state))
             .inner;
-        let ctx = ui.ctx().clone();
         for action in actions {
             match action {
                 SetupAction::PickFolder => {
@@ -194,20 +260,11 @@ impl eframe::App for SetupApp {
                 SetupAction::StartInstall => {
                     self.start_install(&ctx);
                 }
+                SetupAction::StartUninstall => {
+                    self.start_uninstall(&ctx);
+                }
                 SetupAction::Close => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                SetupAction::CloseAndLaunch => {
-                    let exe = self.state.install_dir.join("rustload.exe");
-                    match Command::new(&exe).spawn() {
-                        Ok(_) => {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        Err(err) => {
-                            self.state.stage =
-                                SetupStage::Failed(format!("Не удалось запустить RustLoad: {err}"));
-                        }
-                    }
                 }
             }
         }
@@ -222,15 +279,33 @@ impl eframe::App for SetupApp {
 
 fn run_gui() -> Result<()> {
     let exe = std::env::current_exe()?;
-    let (payload, stage) = match read_embedded_payload(&exe) {
-        Ok(bytes) => (Some(Arc::new(bytes)), SetupStage::Choose),
-        Err(_) => (None, SetupStage::Failed(PAYLOAD_ERROR.to_owned())),
-    };
+    let payload = read_embedded_payload(&exe).ok().map(Arc::new);
     let has_payload = payload.is_some();
+    let default_dir = default_install_dir();
+    let default_layout = InstallLayout::system(&default_dir);
+    let (stage, install_dir, installed_version) =
+        if let Some(installed) = detect_installed(&default_layout) {
+            (
+                SetupStage::Installed,
+                installed.install_dir,
+                installed.version,
+            )
+        } else if has_payload {
+            (SetupStage::Choose, default_dir, None)
+        } else {
+            (
+                SetupStage::Failed(PAYLOAD_ERROR.to_owned()),
+                default_dir,
+                None,
+            )
+        };
     let initial = SetupState {
         stage,
-        install_dir: default_install_dir(),
+        install_dir,
+        installed_version,
         associate: has_payload,
+        desktop_shortcut: has_payload,
+        start_menu_shortcut: has_payload,
         launch: has_payload,
         theme: theme_from_choice(system_theme()),
         installed_theme: None,

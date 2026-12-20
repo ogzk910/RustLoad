@@ -16,11 +16,32 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 const UNINSTALL_SCRIPT: &str = include_str!("../assets/uninstall.ps1");
 const BUSY_EXE: &str = "RustLoad запущен. Закройте его и нажмите «Повторить»";
 
+/// Google Form opened after the uninstaller finishes. Paste the short link here
+/// once the survey questions are ready; an empty value disables opening it.
+pub const UNINSTALL_SURVEY_URL: &str = "";
+
+pub fn non_empty_url(raw: &str) -> Option<&str> {
+    let url = raw.trim();
+    if url.is_empty() { None } else { Some(url) }
+}
+
+pub fn uninstall_survey_url() -> Option<&'static str> {
+    non_empty_url(UNINSTALL_SURVEY_URL)
+}
+
 #[derive(Clone, Debug)]
 pub struct InstallRequest {
     pub install_dir: PathBuf,
     pub app_version: String,
     pub associate: bool,
+    pub desktop_shortcut: bool,
+    pub start_menu_shortcut: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub install_dir: PathBuf,
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +56,7 @@ pub enum InstallStep {
 pub struct InstallLayout {
     pub install_dir: PathBuf,
     pub shortcut_path: PathBuf,
+    pub desktop_shortcut_path: PathBuf,
     pub classes_root: String,
     pub uninstall_key: String,
 }
@@ -44,29 +66,78 @@ impl InstallLayout {
         Self {
             install_dir: install_dir.to_path_buf(),
             shortcut_path: start_menu_dir().join("RustLoad.lnk"),
+            desktop_shortcut_path: desktop_dir().join("RustLoad.lnk"),
             classes_root: "Software\\Classes".to_owned(),
             uninstall_key: "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\RustLoad"
                 .to_owned(),
         }
     }
 
-    pub fn for_tests(install_dir: &Path, shortcut_path: &Path, registry_prefix: &str) -> Self {
+    pub fn for_tests(
+        install_dir: &Path,
+        shortcut_path: &Path,
+        desktop_shortcut_path: &Path,
+        registry_prefix: &str,
+    ) -> Self {
         Self {
             install_dir: install_dir.to_path_buf(),
             shortcut_path: shortcut_path.to_path_buf(),
+            desktop_shortcut_path: desktop_shortcut_path.to_path_buf(),
             classes_root: format!("{registry_prefix}\\Classes"),
             uninstall_key: format!("{registry_prefix}\\Uninstall"),
         }
     }
 }
 
+fn known_folder(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            folder,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut ptr,
+        )
+    };
+    if hr < 0 || ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let os = std::ffi::OsString::from_wide(std::slice::from_raw_parts(ptr, len));
+        CoTaskMemFree(ptr as *const std::ffi::c_void);
+        Some(PathBuf::from(os))
+    }
+}
+
 pub fn start_menu_dir() -> PathBuf {
+    use windows_sys::Win32::UI::Shell::FOLDERID_Programs;
+    if let Some(dir) = known_folder(&FOLDERID_Programs) {
+        return dir;
+    }
     match std::env::var_os("APPDATA") {
         Some(appdata) => PathBuf::from(appdata)
             .join("Microsoft")
             .join("Windows")
             .join("Start Menu")
             .join("Programs"),
+        None => PathBuf::from("."),
+    }
+}
+
+pub fn desktop_dir() -> PathBuf {
+    use windows_sys::Win32::UI::Shell::FOLDERID_Desktop;
+    if let Some(dir) = known_folder(&FOLDERID_Desktop) {
+        return dir;
+    }
+    match std::env::var_os("USERPROFILE") {
+        Some(profile) => PathBuf::from(profile).join("Desktop"),
         None => PathBuf::from("."),
     }
 }
@@ -105,10 +176,71 @@ fn create_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<()> {
         .status()
         .context("не удалось запустить PowerShell для создания ярлыка")?;
     if !status.success() {
-        bail!("не удалось создать ярлык в меню Пуск");
+        bail!("не удалось создать ярлык");
     }
     if !shortcut_path.is_file() {
         bail!("ярлык не был создан");
+    }
+    Ok(())
+}
+
+fn restore_shortcut(path: &Path, backup: &Option<Vec<u8>>) {
+    match backup {
+        Some(bytes) => {
+            let _ = fs::write(path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub fn detect_installed(layout: &InstallLayout) -> Option<InstalledApp> {
+    let reg = hkcu();
+    if let Ok(key) = reg.open_subkey(&layout.uninstall_key) {
+        let location = key
+            .get_value::<String, _>("InstallLocation")
+            .ok()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| layout.install_dir.clone());
+        let version = key.get_value::<String, _>("DisplayVersion").ok();
+        if location.join("uninstall.ps1").is_file() {
+            return Some(InstalledApp {
+                install_dir: location,
+                version,
+            });
+        }
+    }
+    if layout.install_dir.join("uninstall.ps1").is_file() {
+        return Some(InstalledApp {
+            install_dir: layout.install_dir.clone(),
+            version: None,
+        });
+    }
+    None
+}
+
+pub fn run_uninstall_script(install_dir: &Path) -> Result<()> {
+    let script = install_dir.join("uninstall.ps1");
+    if !script.is_file() {
+        bail!("не найден uninstall.ps1. Удаление невозможно");
+    }
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("не удалось запустить uninstall.ps1")?;
+    if !status.success() {
+        bail!("не удалось удалить RustLoad. Закройте приложение и повторите");
     }
     Ok(())
 }
@@ -387,18 +519,30 @@ fn install_app_inner(
     let torrent_backup = backup_key(&reg, &torrent_path);
     let progid_backup = backup_key(&reg, &progid_path);
     let uninstall_backup = backup_key(&reg, &layout.uninstall_key);
-    let shortcut_backup = fs::read(&layout.shortcut_path).ok();
-    let mut shortcut_attempted = false;
+    let start_shortcut_backup = fs::read(&layout.shortcut_path).ok();
+    let desktop_shortcut_backup = fs::read(&layout.desktop_shortcut_path).ok();
+    let mut start_shortcut_attempted = false;
+    let mut desktop_shortcut_attempted = false;
     let mut association_attempted = false;
     let mut uninstall_attempted = false;
 
     let result = (|| -> Result<()> {
-        shortcut_attempted = true;
-        progress(0.7, InstallStep::Shortcut);
-        create_shortcut(&layout.shortcut_path, &target_exe)?;
-        progress(0.8, InstallStep::Shortcut);
-        if fail_after == Some(InstallStep::Shortcut) {
-            bail!("injected failure after shortcut");
+        if request.start_menu_shortcut || request.desktop_shortcut {
+            progress(0.7, InstallStep::Shortcut);
+        }
+        if request.start_menu_shortcut {
+            start_shortcut_attempted = true;
+            create_shortcut(&layout.shortcut_path, &target_exe)?;
+        }
+        if request.desktop_shortcut {
+            desktop_shortcut_attempted = true;
+            create_shortcut(&layout.desktop_shortcut_path, &target_exe)?;
+        }
+        if request.start_menu_shortcut || request.desktop_shortcut {
+            progress(0.8, InstallStep::Shortcut);
+            if fail_after == Some(InstallStep::Shortcut) {
+                bail!("injected failure after shortcut");
+            }
         }
 
         if request.associate {
@@ -466,15 +610,11 @@ fn install_app_inner(
     })();
 
     if let Err(err) = result {
-        if shortcut_attempted {
-            match &shortcut_backup {
-                Some(bytes) => {
-                    let _ = fs::write(&layout.shortcut_path, bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&layout.shortcut_path);
-                }
-            }
+        if start_shortcut_attempted {
+            restore_shortcut(&layout.shortcut_path, &start_shortcut_backup);
+        }
+        if desktop_shortcut_attempted {
+            restore_shortcut(&layout.desktop_shortcut_path, &desktop_shortcut_backup);
         }
         if association_attempted {
             restore_key(&reg, &torrent_path, &torrent_backup);
@@ -523,7 +663,12 @@ mod tests {
         }
 
         fn layout(&self, install_dir: &Path, shortcut: &Path) -> InstallLayout {
-            InstallLayout::for_tests(install_dir, shortcut, &self.prefix)
+            let desktop = shortcut
+                .parent()
+                .and_then(Path::parent)
+                .map(|root| root.join("Desktop").join("RustLoad.lnk"))
+                .unwrap_or_else(|| PathBuf::from("Desktop").join("RustLoad.lnk"));
+            InstallLayout::for_tests(install_dir, shortcut, &desktop, &self.prefix)
         }
     }
 
@@ -539,6 +684,8 @@ mod tests {
             install_dir: install_dir.to_path_buf(),
             app_version: "0.1.0".to_owned(),
             associate,
+            desktop_shortcut: true,
+            start_menu_shortcut: true,
         }
     }
 
@@ -549,6 +696,7 @@ mod tests {
         let install_dir = tmp.join("Programs").join("RustLoad");
         let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
         let layout = reg.layout(&install_dir, &shortcut);
+        let desktop_shortcut = layout.desktop_shortcut_path.clone();
         let payload = b"MZ test payload";
 
         let mut events: Vec<(f32, InstallStep)> = Vec::new();
@@ -566,6 +714,8 @@ mod tests {
         assert!(install_dir.join("uninstall.ps1").is_file());
         assert!(shortcut.is_file());
         assert!(fs::metadata(&shortcut).unwrap().len() > 0);
+        assert!(desktop_shortcut.is_file());
+        assert!(fs::metadata(&desktop_shortcut).unwrap().len() > 0);
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let torrent = hkcu
@@ -777,6 +927,8 @@ mod tests {
 
         let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
         write_file(&shortcut, b"shortcut");
+        let desktop_shortcut = tmp.join("Desktop").join("RustLoad.lnk");
+        write_file(&desktop_shortcut, b"desktop shortcut");
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let classes = format!("{}\\Classes", reg.prefix);
@@ -810,12 +962,15 @@ mod tests {
                 format!(r"HKCU:\{}\Uninstall", reg.prefix),
             )
             .env("RUSTLOAD_TEST_SHORTCUT", &shortcut)
+            .env("RUSTLOAD_TEST_DESKTOP_SHORTCUT", &desktop_shortcut)
             .status()
             .unwrap();
         assert!(status.success());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while (install_dir.join("rustload.exe").exists() || shortcut.exists())
+        while (install_dir.join("rustload.exe").exists()
+            || shortcut.exists()
+            || desktop_shortcut.exists())
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -824,6 +979,7 @@ mod tests {
         assert!(!install_dir.join("uninstall.ps1").exists());
         assert!(!install_dir.join("rustload.exe.new").exists());
         assert!(!shortcut.exists());
+        assert!(!desktop_shortcut.exists());
         assert!(
             install_dir.is_dir(),
             "folder with a foreign file must survive"
@@ -868,6 +1024,7 @@ mod tests {
         let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
         write_file(&shortcut, b"old shortcut bytes");
         let layout = reg.layout(&install_dir, &shortcut);
+        write_file(&layout.desktop_shortcut_path, b"old desktop bytes");
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
         let classes = format!("{}\\Classes", reg.prefix);
@@ -896,6 +1053,10 @@ mod tests {
         assert!(err.to_string().contains("injected"), "{err}");
 
         assert_eq!(fs::read(&shortcut).unwrap(), b"old shortcut bytes");
+        assert_eq!(
+            fs::read(&layout.desktop_shortcut_path).unwrap(),
+            b"old desktop bytes"
+        );
         let torrent = hkcu.open_subkey(format!("{classes}\\.torrent")).unwrap();
         assert_eq!(torrent.get_value::<String, _>("").unwrap(), "Old.Torrent");
         assert_eq!(
@@ -950,6 +1111,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("injected"), "{err}");
         assert!(!shortcut.exists());
+        assert!(!layout.desktop_shortcut_path.exists());
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         assert!(
             hkcu.open_subkey(format!("{}\\Classes", reg.prefix))
@@ -1032,6 +1194,8 @@ mod tests {
                 install_dir: install_dir.clone(),
                 app_version: env!("CARGO_PKG_VERSION").to_owned(),
                 associate: true,
+                desktop_shortcut: true,
+                start_menu_shortcut: true,
             },
             &layout,
             &mut |_, step| steps.push(step),
@@ -1044,6 +1208,12 @@ mod tests {
             shortcut.is_file(),
             "shortcut missing at {}",
             shortcut.display()
+        );
+        let desktop_shortcut = layout.desktop_shortcut_path.clone();
+        assert!(
+            desktop_shortcut.is_file(),
+            "desktop shortcut missing at {}",
+            desktop_shortcut.display()
         );
         assert_eq!(
             hkcu.open_subkey(format!("{classes}\\.torrent"))
@@ -1086,6 +1256,11 @@ mod tests {
             install_dir.display()
         );
         assert!(!shortcut.exists(), "shortcut still exists");
+        assert!(
+            !desktop_shortcut.exists(),
+            "desktop shortcut still exists at {}",
+            desktop_shortcut.display()
+        );
         assert!(
             hkcu.open_subkey(format!("{classes}\\RustLoad.Torrent"))
                 .is_err()
@@ -1178,5 +1353,96 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new exe payload");
         assert!(shortcut.is_file());
+    }
+
+    #[test]
+    fn install_can_skip_both_shortcuts() {
+        let tmp = TempDir::new("install-no-shortcuts");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("RustLoad");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+        let mut req = request(&install_dir, false);
+        req.desktop_shortcut = false;
+        req.start_menu_shortcut = false;
+        let mut steps = Vec::new();
+        install_app(b"payload", &req, &layout, &mut |_, step| {
+            steps.push(step);
+        })
+        .unwrap();
+        assert!(install_dir.join("rustload.exe").is_file());
+        assert!(install_dir.join("uninstall.ps1").is_file());
+        assert!(!shortcut.exists());
+        assert!(!layout.desktop_shortcut_path.exists());
+        assert!(!steps.contains(&InstallStep::Shortcut));
+        assert_eq!(steps.last(), Some(&InstallStep::UninstallEntry));
+    }
+
+    #[test]
+    fn detect_installed_uses_registry_and_uninstall_script() {
+        let tmp = TempDir::new("install-detect");
+        let reg = TestRegistry::new();
+        let install_dir = tmp.join("RustLoad");
+        let shortcut = tmp.join("StartMenu").join("RustLoad.lnk");
+        let layout = reg.layout(&install_dir, &shortcut);
+        assert_eq!(detect_installed(&layout), None);
+
+        install_app(
+            b"payload",
+            &request(&install_dir, false),
+            &layout,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            detect_installed(&layout),
+            Some(InstalledApp {
+                install_dir: install_dir.clone(),
+                version: Some("0.1.0".to_owned()),
+            })
+        );
+
+        fs::remove_file(install_dir.join("uninstall.ps1")).unwrap();
+        assert_eq!(detect_installed(&layout), None);
+
+        write_file(&install_dir.join("uninstall.ps1"), b"# uninstall");
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        hkcu.delete_subkey_all(format!("{}\\Uninstall", reg.prefix))
+            .unwrap();
+        assert_eq!(
+            detect_installed(&layout),
+            Some(InstalledApp {
+                install_dir: install_dir.clone(),
+                version: None,
+            })
+        );
+    }
+
+    #[test]
+    fn survey_url_is_used_only_when_not_empty() {
+        assert_eq!(non_empty_url(""), None);
+        assert_eq!(non_empty_url("   "), None);
+        assert_eq!(
+            non_empty_url(" https://forms.gle/example "),
+            Some("https://forms.gle/example")
+        );
+        assert_eq!(uninstall_survey_url(), non_empty_url(UNINSTALL_SURVEY_URL));
+    }
+
+    #[test]
+    fn run_uninstall_script_reports_success_and_failure() {
+        let tmp = TempDir::new("uninstall-runner");
+        write_file(
+            &tmp.join("uninstall.ps1"),
+            b"Set-Content -LiteralPath (Join-Path $PSScriptRoot 'ran.txt') -Value 'ok'\r\nexit 0\r\n",
+        );
+        run_uninstall_script(tmp.path()).unwrap();
+        assert_eq!(fs::read(tmp.join("ran.txt")).unwrap(), b"ok\r\n");
+
+        write_file(&tmp.join("uninstall.ps1"), b"exit 7\r\n");
+        assert!(run_uninstall_script(tmp.path()).is_err());
+
+        let empty = TempDir::new("uninstall-runner-empty");
+        assert!(run_uninstall_script(empty.path()).is_err());
     }
 }
