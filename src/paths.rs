@@ -1,0 +1,162 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+static PROBE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    pub data_dir: PathBuf,
+    pub default_download_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn system() -> Result<Self> {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .context("не удалось определить папку локальных данных")?;
+        let profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .context("не удалось определить папку пользователя")?;
+        Ok(Self::custom(
+            local.join("RustLoad"),
+            profile.join("Downloads").join("RustLoad"),
+        ))
+    }
+
+    pub fn custom(data_dir: PathBuf, default_download_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            default_download_dir,
+        }
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.data_dir.join("config.json")
+    }
+
+    pub fn state_file(&self) -> PathBuf {
+        self.data_dir.join("state.json")
+    }
+
+    pub fn session_dir(&self) -> PathBuf {
+        self.data_dir.join("session")
+    }
+
+    pub fn torrents_dir(&self) -> PathBuf {
+        self.data_dir.join("torrents")
+    }
+
+    pub fn ipc_port_file(&self) -> PathBuf {
+        self.data_dir.join("ipc.port")
+    }
+
+    pub fn dht_file(&self) -> PathBuf {
+        self.data_dir.join("dht.json")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.data_dir.join("rustload.log")
+    }
+}
+
+fn probe_file(dir: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let id = PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".rustload-write-test-{}-{id}-{nanos}",
+        std::process::id()
+    ))
+}
+
+pub fn validate_writable_dir(dir: &Path) -> Result<()> {
+    if dir.exists() && !dir.is_dir() {
+        bail!("путь занят файлом, а не папкой");
+    }
+    fs::create_dir_all(dir).with_context(|| format!("не удалось создать папку {}", dir.display()))?;
+    if !dir.is_dir() {
+        bail!("путь не является папкой");
+    }
+    let probe = probe_file(dir);
+    fs::write(&probe, b"ok").with_context(|| format!("нет доступа на запись в {}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Checks the saved download folder without creating it: if it is missing,
+/// the nearest existing parent is checked instead.
+pub fn check_download_dir_ready(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        return validate_writable_dir(dir);
+    }
+    let mut ancestor = dir.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            return validate_writable_dir(candidate);
+        }
+        ancestor = candidate.parent();
+    }
+    bail!("не найдена существующая родительская папка для загрузок");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TempDir, write_file};
+    use std::fs;
+
+    #[test]
+    fn custom_paths_lay_out_app_files() {
+        let tmp = TempDir::new("paths");
+        let data = tmp.join("data");
+        let downloads = tmp.join("downloads");
+        let paths = Paths::custom(data.clone(), downloads.clone());
+        assert_eq!(paths.config_file(), data.join("config.json"));
+        assert_eq!(paths.state_file(), data.join("state.json"));
+        assert_eq!(paths.session_dir(), data.join("session"));
+        assert_eq!(paths.torrents_dir(), data.join("torrents"));
+        assert_eq!(paths.ipc_port_file(), data.join("ipc.port"));
+        assert_eq!(paths.default_download_dir, downloads);
+    }
+
+    #[test]
+    fn writable_dir_creates_missing_folder() {
+        let tmp = TempDir::new("writable");
+        let dir = tmp.join("a").join("b");
+        validate_writable_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn writable_dir_rejects_file_path() {
+        let tmp = TempDir::new("writable-file");
+        let file = tmp.join("not-a-dir");
+        write_file(&file, b"x");
+        assert!(validate_writable_dir(&file).is_err());
+    }
+
+    #[test]
+    fn ready_check_does_not_create_missing_download_dir() {
+        let tmp = TempDir::new("ready");
+        let dir = tmp.join("fresh").join("nested");
+        check_download_dir_ready(&dir).unwrap();
+        assert!(!dir.exists());
+        let file = tmp.join("blocker");
+        write_file(&file, b"x");
+        assert!(check_download_dir_ready(&file.join("child")).is_err());
+        let _ = fs::remove_dir_all(tmp.path());
+    }
+}

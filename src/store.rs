@@ -1,0 +1,218 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Config {
+    pub download_dir: PathBuf,
+    pub theme: ThemeChoice,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TorrentRecord {
+    pub info_hash: String,
+    pub name: String,
+    pub output_folder: PathBuf,
+    pub torrent_file: String,
+    pub paused: bool,
+    pub had_error: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PersistedState {
+    pub torrents: Vec<TorrentRecord>,
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("не удалось создать папку {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let tmp = path.with_file_name(format!("{file_name}.tmp"));
+    fs::write(&tmp, bytes).with_context(|| format!("не удалось записать {}", tmp.display()))?;
+    if let Err(first_err) = fs::rename(&tmp, path) {
+        if path.exists() {
+            fs::remove_file(path).ok();
+            fs::rename(&tmp, path).with_context(|| {
+                let _ = fs::remove_file(&tmp);
+                format!("не удалось заменить {}", path.display())
+            })?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(first_err).with_context(|| format!("не удалось заменить {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+pub fn load_config(data_dir: &Path, defaults: Config) -> Config {
+    let path = data_dir.join("config.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return defaults;
+    };
+    serde_json::from_str(&text).unwrap_or(defaults)
+}
+
+pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(cfg).context("не удалось сериализовать конфиг")?;
+    atomic_write(&data_dir.join("config.json"), &bytes)
+}
+
+pub fn load_state(data_dir: &Path) -> PersistedState {
+    let path = data_dir.join("state.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => return PersistedState::default(),
+    };
+    match serde_json::from_str(&text) {
+        Ok(state) => state,
+        Err(_) => {
+            let backup = data_dir.join("state.json.bak");
+            if backup.exists() {
+                let _ = fs::remove_file(&backup);
+            }
+            let _ = fs::rename(&path, &backup);
+            PersistedState::default()
+        }
+    }
+}
+
+pub fn save_state(data_dir: &Path, state: &PersistedState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("не удалось сериализовать состояние")?;
+    atomic_write(&data_dir.join("state.json"), &bytes)
+}
+
+fn valid_hash(info_hash: &str) -> bool {
+    !info_hash.is_empty()
+        && info_hash.len() <= 128
+        && info_hash.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+pub fn cache_torrent(data_dir: &Path, info_hash: &str, bytes: &[u8]) -> Result<String> {
+    if !valid_hash(info_hash) {
+        bail!("некорректный info hash");
+    }
+    let relative = format!("torrents/{info_hash}.torrent");
+    atomic_write(&data_dir.join("torrents").join(format!("{info_hash}.torrent")), bytes)?;
+    Ok(relative)
+}
+
+pub fn read_cached_torrent(data_dir: &Path, record: &TorrentRecord) -> Result<Vec<u8>> {
+    let rel = Path::new(&record.torrent_file);
+    if rel.is_absolute() {
+        bail!("путь к кэшу торрента должен быть относительным");
+    }
+    let mut components = rel.components();
+    match components.next() {
+        Some(Component::Normal(first)) if first == "torrents" => {}
+        _ => bail!("некорректный путь к кэшу торрента"),
+    }
+    let mut normal_count = 1;
+    for component in components {
+        match component {
+            Component::Normal(_) => normal_count += 1,
+            _ => bail!("некорректный путь к кэшу торрента"),
+        }
+    }
+    if normal_count != 2 {
+        bail!("некорректный путь к кэшу торрента");
+    }
+    let path = data_dir.join(rel);
+    fs::read(&path).with_context(|| format!("не удалось прочитать {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TempDir, write_file};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn record(info_hash: &str, name: &str) -> TorrentRecord {
+        TorrentRecord {
+            info_hash: info_hash.to_owned(),
+            name: name.to_owned(),
+            output_folder: PathBuf::from(format!("C:/Downloads/{name}")),
+            torrent_file: format!("torrents/{info_hash}.torrent"),
+            paused: false,
+            had_error: false,
+        }
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let tmp = TempDir::new("store-config");
+        let defaults = Config {
+            download_dir: tmp.join("downloads"),
+            theme: ThemeChoice::Dark,
+        };
+        let loaded = load_config(tmp.path(), defaults.clone());
+        assert_eq!(loaded, defaults);
+
+        let cfg = Config {
+            download_dir: tmp.join("other"),
+            theme: ThemeChoice::Light,
+        };
+        save_config(tmp.path(), &cfg).unwrap();
+        assert_eq!(load_config(tmp.path(), defaults), cfg);
+    }
+
+    #[test]
+    fn state_preserves_order_and_recovers_from_corruption() {
+        let tmp = TempDir::new("store-state");
+        assert_eq!(load_state(tmp.path()), PersistedState::default());
+
+        let state = PersistedState {
+            torrents: vec![record("bbbb", "Второй"), record("aaaa", "Первый")],
+        };
+        save_state(tmp.path(), &state).unwrap();
+        let loaded = load_state(tmp.path());
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.torrents[0].name, "Второй");
+
+        write_file(&tmp.join("state.json"), b"{ broken json");
+        let recovered = load_state(tmp.path());
+        assert_eq!(recovered, PersistedState::default());
+        assert_eq!(
+            fs::read(tmp.join("state.json.bak")).unwrap(),
+            b"{ broken json"
+        );
+    }
+
+    #[test]
+    fn torrent_cache_roundtrip_and_path_escape_rejected() {
+        let tmp = TempDir::new("store-cache");
+        let bytes = b"d4:infod4:name4:testee";
+        let rel = cache_torrent(tmp.path(), "abc123", bytes).unwrap();
+        let rec = TorrentRecord {
+            torrent_file: rel,
+            ..record("abc123", "test")
+        };
+        assert_eq!(read_cached_torrent(tmp.path(), &rec).unwrap(), bytes);
+
+        write_file(&tmp.join("evil"), b"secret");
+        let escape = TorrentRecord {
+            torrent_file: "../evil".to_owned(),
+            ..record("abc123", "test")
+        };
+        assert!(read_cached_torrent(tmp.path(), &escape).is_err());
+
+        let absolute = TorrentRecord {
+            torrent_file: tmp.join("evil").to_string_lossy().into_owned(),
+            ..record("abc123", "test")
+        };
+        assert!(read_cached_torrent(tmp.path(), &absolute).is_err());
+    }
+}

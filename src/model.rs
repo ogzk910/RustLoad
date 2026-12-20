@@ -1,0 +1,277 @@
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TorrentStatus {
+    Connecting,
+    SearchingPeers,
+    Downloading,
+    Paused,
+    Completed,
+    Error(String),
+}
+
+impl TorrentStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Connecting | Self::SearchingPeers | Self::Downloading
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TorrentView {
+    pub info_hash: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub progress_bytes: u64,
+    pub speed_bps: u64,
+    pub peers: usize,
+    pub eta_secs: Option<u64>,
+    pub status: TorrentStatus,
+    pub output_folder: PathBuf,
+    pub folder_exists: bool,
+}
+
+impl TorrentView {
+    pub fn fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.progress_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawStats {
+    pub live: bool,
+    pub paused: bool,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub progress_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub peers: usize,
+    pub eta_secs: Option<u64>,
+}
+
+pub fn derive_status(raw: &RawStats) -> TorrentStatus {
+    if raw.finished {
+        TorrentStatus::Completed
+    } else if let Some(error) = &raw.error {
+        TorrentStatus::Error(error.clone())
+    } else if raw.paused {
+        TorrentStatus::Paused
+    } else if !raw.live {
+        TorrentStatus::Connecting
+    } else if raw.speed_bps == 0 {
+        TorrentStatus::SearchingPeers
+    } else {
+        TorrentStatus::Downloading
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Banner {
+    pub is_error: bool,
+    pub text: String,
+    pub highlight_hash: Option<String>,
+}
+
+impl Banner {
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            text: text.into(),
+            highlight_hash: None,
+        }
+    }
+
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            text: text.into(),
+            highlight_hash: None,
+        }
+    }
+
+    pub fn highlight(text: impl Into<String>, info_hash: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            text: text.into(),
+            highlight_hash: Some(info_hash.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatalError {
+    pub title: String,
+    pub message: String,
+    pub can_change_folder: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadState {
+    #[default]
+    Restoring,
+    Ready,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineSnapshot {
+    pub load: LoadState,
+    pub torrents: Vec<TorrentView>,
+    pub banner: Option<Banner>,
+    pub fatal: Option<FatalError>,
+    pub download_dir: PathBuf,
+    pub tuning_line: String,
+    pub wake_seq: u64,
+}
+
+impl Default for EngineSnapshot {
+    fn default() -> Self {
+        Self {
+            load: LoadState::Restoring,
+            torrents: Vec::new(),
+            banner: None,
+            fatal: None,
+            download_dir: PathBuf::new(),
+            tuning_line: String::new(),
+            wake_seq: 0,
+        }
+    }
+}
+
+impl EngineSnapshot {
+    pub fn is_active(&self) -> bool {
+        self.torrents.iter().any(|t| t.status.is_active())
+    }
+
+    pub fn total_speed_bps(&self) -> u64 {
+        self.torrents
+            .iter()
+            .filter(|t| matches!(t.status, TorrentStatus::Downloading))
+            .map(|t| t.speed_bps)
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn raw() -> RawStats {
+        RawStats {
+            live: true,
+            paused: false,
+            finished: false,
+            error: None,
+            progress_bytes: 50,
+            total_bytes: 100,
+            speed_bps: 1024,
+            peers: 3,
+            eta_secs: Some(5),
+        }
+    }
+
+    fn view(hash: &str, status: TorrentStatus, speed_bps: u64) -> TorrentView {
+        TorrentView {
+            info_hash: hash.to_owned(),
+            name: hash.to_owned(),
+            total_bytes: 100,
+            progress_bytes: 50,
+            speed_bps,
+            peers: 2,
+            eta_secs: None,
+            status,
+            output_folder: PathBuf::from("C:/Downloads/x"),
+            folder_exists: true,
+        }
+    }
+
+    #[test]
+    fn derives_status_in_priority_order() {
+        let mut r = raw();
+        assert_eq!(derive_status(&r), TorrentStatus::Downloading);
+
+        r.speed_bps = 0;
+        assert_eq!(derive_status(&r), TorrentStatus::SearchingPeers);
+
+        r.live = false;
+        assert_eq!(derive_status(&r), TorrentStatus::Connecting);
+
+        r.paused = true;
+        assert_eq!(derive_status(&r), TorrentStatus::Paused);
+
+        r.error = Some("диск переполнен".to_owned());
+        assert_eq!(
+            derive_status(&r),
+            TorrentStatus::Error("диск переполнен".to_owned())
+        );
+
+        r.finished = true;
+        assert_eq!(derive_status(&r), TorrentStatus::Completed);
+    }
+
+    #[test]
+    fn snapshot_totals_and_activity() {
+        let snapshot = EngineSnapshot {
+            load: LoadState::Ready,
+            torrents: vec![
+                view("a", TorrentStatus::Downloading, 100),
+                view("b", TorrentStatus::Downloading, 50),
+                view("c", TorrentStatus::SearchingPeers, 999),
+                view("d", TorrentStatus::Paused, 999),
+                view("e", TorrentStatus::Completed, 999),
+                view("f", TorrentStatus::Error("x".into()), 999),
+            ],
+            banner: None,
+            fatal: None,
+            download_dir: PathBuf::from("C:/Downloads"),
+            tuning_line: "Авторежим · 4 потока · до 80 пиров".to_owned(),
+            wake_seq: 0,
+        };
+        assert_eq!(snapshot.total_speed_bps(), 150);
+        assert!(snapshot.is_active());
+
+        let idle = EngineSnapshot {
+            torrents: vec![
+                view("d", TorrentStatus::Paused, 0),
+                view("e", TorrentStatus::Completed, 0),
+            ],
+            ..snapshot
+        };
+        assert!(!idle.is_active());
+        assert_eq!(idle.total_speed_bps(), 0);
+
+        for status in [
+            TorrentStatus::Connecting,
+            TorrentStatus::SearchingPeers,
+            TorrentStatus::Downloading,
+        ] {
+            assert!(status.is_active(), "{status:?}");
+        }
+        for status in [
+            TorrentStatus::Paused,
+            TorrentStatus::Completed,
+            TorrentStatus::Error("x".into()),
+        ] {
+            assert!(!status.is_active(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn fraction_is_clamped() {
+        let mut v = view("a", TorrentStatus::Downloading, 1);
+        v.progress_bytes = 50;
+        v.total_bytes = 100;
+        assert!((v.fraction() - 0.5).abs() < f32::EPSILON);
+        v.progress_bytes = 500;
+        assert_eq!(v.fraction(), 1.0);
+        v.total_bytes = 0;
+        assert_eq!(v.fraction(), 0.0);
+    }
+}
