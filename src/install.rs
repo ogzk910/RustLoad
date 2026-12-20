@@ -204,14 +204,16 @@ pub fn detect_installed(layout: &InstallLayout) -> Option<InstalledApp> {
             .map(PathBuf::from)
             .unwrap_or_else(|| layout.install_dir.clone());
         let version = key.get_value::<String, _>("DisplayVersion").ok();
-        if location.join("uninstall.ps1").is_file() {
+        if location.join("rustload.exe").is_file() && location.join("uninstall.ps1").is_file() {
             return Some(InstalledApp {
                 install_dir: location,
                 version,
             });
         }
     }
-    if layout.install_dir.join("uninstall.ps1").is_file() {
+    if layout.install_dir.join("rustload.exe").is_file()
+        && layout.install_dir.join("uninstall.ps1").is_file()
+    {
         return Some(InstalledApp {
             install_dir: layout.install_dir.clone(),
             version: None,
@@ -605,6 +607,11 @@ fn install_app_inner(
         progress(1.0, InstallStep::UninstallEntry);
         if fail_after == Some(InstallStep::UninstallEntry) {
             bail!("injected failure after uninstall entry");
+        }
+        if !target_exe.is_file() {
+            bail!(
+                "антивирус удалил rustload.exe во время установки. Разрешите файл в Защитнике Windows и нажмите «Повторить»"
+            );
         }
         Ok(())
     })();
@@ -1401,6 +1408,12 @@ mod tests {
                 version: Some("0.1.0".to_owned()),
             })
         );
+
+        // A partial installation without rustload.exe (for example after an
+        // antivirus quarantine) must offer install again, not uninstall.
+        fs::remove_file(install_dir.join("rustload.exe")).unwrap();
+        assert_eq!(detect_installed(&layout), None);
+        write_file(&install_dir.join("rustload.exe"), b"payload");
 
         fs::remove_file(install_dir.join("uninstall.ps1")).unwrap();
         assert_eq!(detect_installed(&layout), None);

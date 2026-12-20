@@ -66,6 +66,18 @@ fn first_line(text: &str, fallback: &str) -> String {
         .to_owned()
 }
 
+const ERROR_VIRUS_INFECTED: i32 = 225;
+
+fn launch_error(err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(ERROR_VIRUS_INFECTED) {
+        "Антивирус заблокировал запуск RustLoad (ошибка 225). Разрешите rustload.exe в Защитнике Windows или добавьте папку установки в исключения и нажмите «Повторить»".to_owned()
+    } else {
+        format!("Не удалось запустить RustLoad: {err}")
+    }
+}
+
+const LAUNCH_EXE_MISSING: &str = "Файл rustload.exe не найден после установки. Возможно, его удалил антивирус. Разрешите файл в Защитнике Windows и нажмите «Повторить»";
+
 struct SetupApp {
     state: SetupState,
     payload: Option<Arc<Vec<u8>>>,
@@ -220,16 +232,20 @@ impl SetupApp {
             self.events_rx = None;
         }
         if self.state.stage == SetupStage::Done && self.state.launch {
-            self.state.launch = false;
             let exe = self.state.install_dir.join("rustload.exe");
-            match Command::new(&exe).spawn() {
-                Ok(_) => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(err) => {
-                    self.state.launch = true;
-                    self.state.stage =
-                        SetupStage::Failed(format!("Не удалось запустить RustLoad: {err}"));
+            if !exe.is_file() {
+                self.state.launch = true;
+                self.state.stage = SetupStage::Failed(LAUNCH_EXE_MISSING.to_owned());
+            } else {
+                self.state.launch = false;
+                match Command::new(&exe).spawn() {
+                    Ok(_) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.state.launch = true;
+                        self.state.stage = SetupStage::Failed(launch_error(&err));
+                    }
                 }
             }
         }
@@ -332,4 +348,23 @@ fn run_gui() -> Result<()> {
     )
     .map_err(|err| anyhow::anyhow!("не удалось открыть окно установщика: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_error_explains_antivirus_block() {
+        let blocked = std::io::Error::from_raw_os_error(ERROR_VIRUS_INFECTED);
+        let text = launch_error(&blocked);
+        assert!(text.contains("Антивирус"), "{text}");
+        assert!(text.contains("225"), "{text}");
+        assert!(text.contains("Повторить"), "{text}");
+
+        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "нет файла");
+        let text = launch_error(&other);
+        assert!(text.contains("Не удалось запустить RustLoad"), "{text}");
+        assert!(text.contains("нет файла"), "{text}");
+    }
 }
