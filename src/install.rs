@@ -330,7 +330,7 @@ mod tests {
     use crate::test_support::{TempDir, write_file};
     use std::fs::{self, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use winreg::RegKey;
@@ -498,6 +498,126 @@ mod tests {
         fs::remove_file(&install_dir).unwrap();
         install_app(b"payload", &request(&install_dir, true), &layout, &mut |_, _| {}).unwrap();
         assert!(install_dir.join("rustload.exe").is_file());
+    }
+
+    #[test]
+    #[ignore = "installs into the real user profile and runs uninstall.ps1"]
+    fn real_install_and_uninstall_roundtrip() {
+        use crate::payload::read_embedded_payload;
+        use std::process::Command as ProcessCommand;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let setup_exe = repo_root.join("dist").join("RustLoad-Setup.exe");
+        let payload = read_embedded_payload(&setup_exe).expect("setup payload");
+        assert!(payload.len() > 1_000_000, "payload looks too small");
+
+        let install_dir = default_install_dir();
+        let shortcut = start_menu_dir().join("RustLoad.lnk");
+        let layout = InstallLayout::system(&install_dir);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let classes = r"Software\Classes";
+
+        let previous_assoc = hkcu
+            .open_subkey(format!("{classes}\\.torrent"))
+            .ok()
+            .and_then(|key| key.get_value::<String, _>("").ok());
+
+        let data_dir = Path::new(&std::env::var_os("LOCALAPPDATA").unwrap()).join("RustLoad");
+        let config_before = fs::read(data_dir.join("config.json")).ok();
+        let data_existed = data_dir.exists();
+        let downloads_before = std::env::var_os("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Downloads").join("RustLoad").exists());
+
+        let mut steps = Vec::new();
+        install_app(
+            &payload,
+            &InstallRequest {
+                install_dir: install_dir.clone(),
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                associate: true,
+            },
+            &layout,
+            &mut |_, step| steps.push(step),
+        )
+        .expect("install into real profile");
+
+        assert!(install_dir.join("rustload.exe").is_file());
+        assert!(install_dir.join("uninstall.ps1").is_file());
+        assert!(shortcut.is_file(), "shortcut missing at {}", shortcut.display());
+        assert_eq!(
+            hkcu.open_subkey(format!("{classes}\\.torrent"))
+                .unwrap()
+                .get_value::<String, _>("")
+                .unwrap(),
+            "RustLoad.Torrent"
+        );
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\RustLoad.Torrent\\shell\\open\\command"))
+                .is_ok()
+        );
+        assert!(
+            hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad")
+                .is_ok()
+        );
+        assert_eq!(steps.last(), Some(&InstallStep::UninstallEntry));
+
+        let script = install_dir.join("uninstall.ps1");
+        let status = ProcessCommand::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .status()
+            .expect("run uninstall.ps1");
+        assert!(status.success(), "uninstall.ps1 failed: {status}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while install_dir.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(!install_dir.exists(), "install dir still exists: {}", install_dir.display());
+        assert!(!shortcut.exists(), "shortcut still exists");
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\RustLoad.Torrent"))
+                .is_err()
+        );
+        assert!(
+            hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustLoad")
+                .is_err()
+        );
+        assert!(
+            hkcu.open_subkey(format!("{classes}\\.torrent")).is_err()
+                || hkcu
+                    .open_subkey(format!("{classes}\\.torrent"))
+                    .unwrap()
+                    .get_value::<String, _>("")
+                    .ok()
+                    .as_deref()
+                    != Some("RustLoad.Torrent")
+        );
+
+        if let Some(previous) = previous_assoc {
+            let (key, _) = hkcu.create_subkey(format!("{classes}\\.torrent")).unwrap();
+            key.set_value("", &previous).unwrap();
+        }
+
+        assert_eq!(data_dir.exists(), data_existed);
+        assert_eq!(fs::read(data_dir.join("config.json")).ok(), config_before);
+        if let Some(before) = downloads_before {
+            assert_eq!(
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+                    .join("Downloads")
+                    .join("RustLoad")
+                    .exists(),
+                before
+            );
+        }
     }
 
     #[test]
