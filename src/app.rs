@@ -16,7 +16,8 @@ use crate::model::Banner;
 use crate::paths::validate_writable_dir;
 use crate::startup::apply_autostart;
 use crate::store::{
-    BehaviorSettings, Config, SpeedSettings, ThemeChoice, WindowPlacement, save_config,
+    BehaviorSettings, Config, NetworkSettings, SpeedSettings, ThemeChoice, WindowPlacement,
+    save_config,
 };
 use crate::taskbar::TaskbarProgress;
 use crate::theme::{self, ThemeMode};
@@ -77,6 +78,42 @@ fn parse_ratio(raw: &str) -> Result<Option<f64>, ()> {
         return Err(());
     }
     Ok(Some(value))
+}
+
+fn parse_queue_limit(raw: &str) -> Result<u32, ()> {
+    let text = raw.trim();
+    if text.is_empty() || text == "0" {
+        return Ok(0);
+    }
+    let value: u32 = text.parse().map_err(|_| ())?;
+    if value > 100 {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn parse_port(raw: &str) -> Result<Option<u16>, ()> {
+    let text = raw.trim();
+    if text.is_empty() || text == "0" {
+        return Ok(None);
+    }
+    let value: u16 = text.parse().map_err(|_| ())?;
+    if value == 0 {
+        return Err(());
+    }
+    Ok(Some(value))
+}
+
+fn parse_proxy(raw: &str) -> Result<Option<String>, ()> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let url = reqwest::Url::parse(text).map_err(|_| ())?;
+    if url.scheme() != "socks5" || url.host_str().is_none() || url.port().is_none() {
+        return Err(());
+    }
+    Ok(Some(text.to_owned()))
 }
 
 enum UpdateEvent {
@@ -483,6 +520,39 @@ impl RustLoadApp {
                 return;
             }
         };
+        let max_active_downloads = match parse_queue_limit(&draft.queue_limit) {
+            Ok(value) => value,
+            Err(()) => {
+                self.settings_error(pick(
+                    lang,
+                    "Одновременных загрузок может быть от 0 до 100",
+                    "Concurrent downloads must be between 0 and 100",
+                ));
+                return;
+            }
+        };
+        let listen_port = match parse_port(&draft.listen_port) {
+            Ok(value) => value,
+            Err(()) => {
+                self.settings_error(pick(
+                    lang,
+                    "Порт должен быть от 1 до 65535 или пустым",
+                    "Port must be between 1 and 65535 or empty",
+                ));
+                return;
+            }
+        };
+        let proxy_url = match parse_proxy(&draft.proxy_url) {
+            Ok(value) => value,
+            Err(()) => {
+                self.settings_error(pick(
+                    lang,
+                    "Прокси должен быть вида socks5://хост:порт",
+                    "Proxy must look like socks5://host:port",
+                ));
+                return;
+            }
+        };
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(err) => {
@@ -509,10 +579,18 @@ impl RustLoadApp {
             upload_limit_kbps: upload_limit,
             stop_seed_ratio: stop_ratio,
             pause_on_complete: draft.pause_on_complete,
+            max_active_downloads,
         };
+        let network = NetworkSettings {
+            listen_port,
+            proxy_url,
+            upnp: draft.upnp,
+        }
+        .sanitized();
         self.config.language = draft.language;
         self.config.theme = choice_from_theme(draft.theme);
         self.config.speed = speed.clone();
+        self.config.network = network;
         self.config.behavior = BehaviorSettings {
             start_with_windows: draft.start_with_windows,
             start_minimized: draft.start_minimized,
@@ -897,5 +975,30 @@ mod tests {
         assert_eq!(parse_ratio("0"), Ok(None));
         assert_eq!(parse_ratio("-1"), Err(()));
         assert_eq!(parse_ratio("NaN"), Err(()));
+
+        assert_eq!(parse_queue_limit(""), Ok(0));
+        assert_eq!(parse_queue_limit(" 3 "), Ok(3));
+        assert_eq!(parse_queue_limit("100"), Ok(100));
+        assert_eq!(parse_queue_limit("101"), Err(()));
+        assert_eq!(parse_queue_limit("abc"), Err(()));
+
+        assert_eq!(parse_port(""), Ok(None));
+        assert_eq!(parse_port("0"), Ok(None));
+        assert_eq!(parse_port("51413"), Ok(Some(51413)));
+        assert_eq!(parse_port("65536"), Err(()));
+        assert_eq!(parse_port("abc"), Err(()));
+
+        assert_eq!(parse_proxy(""), Ok(None));
+        assert_eq!(
+            parse_proxy(" socks5://user:pass@127.0.0.1:1080 "),
+            Ok(Some("socks5://user:pass@127.0.0.1:1080".to_owned()))
+        );
+        assert_eq!(
+            parse_proxy("socks5://proxy.local:1080"),
+            Ok(Some("socks5://proxy.local:1080".to_owned()))
+        );
+        assert_eq!(parse_proxy("http://127.0.0.1:8080"), Err(()));
+        assert_eq!(parse_proxy("socks5://127.0.0.1"), Err(()));
+        assert_eq!(parse_proxy("not a url"), Err(()));
     }
 }

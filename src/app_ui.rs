@@ -106,6 +106,10 @@ pub struct SettingsDraft {
     pub upload_limit: String,
     pub stop_ratio: String,
     pub pause_on_complete: bool,
+    pub queue_limit: String,
+    pub listen_port: String,
+    pub proxy_url: String,
+    pub upnp: bool,
     pub error: Option<String>,
 }
 
@@ -115,6 +119,18 @@ pub fn format_limit_input(kbps: u32) -> String {
     } else {
         kbps.to_string()
     }
+}
+
+pub fn format_queue_input(limit: u32) -> String {
+    if limit == 0 {
+        String::new()
+    } else {
+        limit.to_string()
+    }
+}
+
+pub fn format_port_input(port: Option<u16>) -> String {
+    port.map(|value| value.to_string()).unwrap_or_default()
 }
 
 pub fn format_ratio_input(ratio: f64) -> String {
@@ -146,6 +162,10 @@ impl SettingsDraft {
                 .map(format_ratio_input)
                 .unwrap_or_default(),
             pause_on_complete: config.speed.pause_on_complete,
+            queue_limit: format_queue_input(config.speed.max_active_downloads),
+            listen_port: format_port_input(config.network.listen_port),
+            proxy_url: config.network.proxy_url.clone().unwrap_or_default(),
+            upnp: config.network.upnp,
             error: None,
         }
     }
@@ -3853,6 +3873,40 @@ fn draw_settings_modal(
                             row,
                             pick(
                                 lang,
+                                "Одновременно скачивать",
+                                "Concurrent downloads",
+                            ),
+                            pick(
+                                lang,
+                                "Сколько торрентов скачивать одновременно. 0 или пусто: без ограничения",
+                                "How many torrents download at once. 0 or empty: unlimited",
+                            ),
+                        );
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - field_w, row.center().y - field_h / 2.0),
+                            vec2(field_w, field_h),
+                        );
+                        focus_ids.push(settings_input_id(ui, "queue_limit"));
+                        let queue_label =
+                            pick(lang, "Одновременно скачивать", "Concurrent downloads");
+                        let queue_placeholder = pick(lang, "Без ограничения", "Unlimited");
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "queue_limit",
+                            &mut draft.queue_limit,
+                            queue_placeholder,
+                            queue_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(
+                                lang,
                                 "Остановить отдачу после ratio",
                                 "Stop seeding after ratio",
                             ),
@@ -3906,6 +3960,81 @@ fn draw_settings_modal(
                             pal,
                         ) {
                             draft.pause_on_complete = !draft.pause_on_complete;
+                        }
+                        divider(ui, row);
+
+                        ui.add_space(16.0);
+                        settings_section_title(ui, width, pick(lang, "Сеть", "Network"), pal);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "Порт прослушивания", "Listening port"),
+                            pick(
+                                lang,
+                                "Пусто: 42413 или свободный порт. Применится после перезапуска",
+                                "Empty: 42413 or a free port. Applies after restart",
+                            ),
+                        );
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - field_w, row.center().y - field_h / 2.0),
+                            vec2(field_w, field_h),
+                        );
+                        focus_ids.push(settings_input_id(ui, "listen_port"));
+                        let port_label = pick(lang, "Порт прослушивания", "Listening port");
+                        let port_placeholder = pick(lang, "Авто", "Auto");
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "listen_port",
+                            &mut draft.listen_port,
+                            port_placeholder,
+                            port_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        setting_text(
+                            ui,
+                            row,
+                            pick(lang, "SOCKS5-прокси", "SOCKS5 proxy"),
+                            pick(
+                                lang,
+                                "socks5://[логин:пароль@]хост:порт. Применится после перезапуска",
+                                "socks5://[user:password@]host:port. Applies after restart",
+                            ),
+                        );
+                        let proxy_w = 300.0_f32.min((width - 250.0).max(field_w));
+                        let f_rect = Rect::from_min_size(
+                            pos2(row.right() - proxy_w, row.center().y - field_h / 2.0),
+                            vec2(proxy_w, field_h),
+                        );
+                        focus_ids.push(settings_input_id(ui, "proxy_url"));
+                        let proxy_label = pick(lang, "SOCKS5-прокси", "SOCKS5 proxy");
+                        let proxy_placeholder = pick(lang, "Не используется", "Not used");
+                        settings_input(
+                            ui,
+                            f_rect,
+                            "proxy_url",
+                            &mut draft.proxy_url,
+                            proxy_placeholder,
+                            proxy_label,
+                            pal,
+                        );
+                        divider(ui, row);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        let title = pick(lang, "Пробрасывать порт через UPnP", "Forward port with UPnP");
+                        let hint = pick(
+                            lang,
+                            "Открывать порт на роутере автоматически. Применится после перезапуска",
+                            "Open the port on your router automatically. Applies after restart",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "upnp"));
+                        if settings_checkbox(ui, row, "upnp", title, hint, draft.upnp, pal) {
+                            draft.upnp = !draft.upnp;
                         }
                         divider(ui, row);
 
@@ -4523,6 +4652,7 @@ mod tests {
             language: Language::Russian,
             speed: SpeedSettings::default(),
             behavior: BehaviorSettings::default(),
+            network: crate::store::NetworkSettings::default(),
             window: None,
             whats_new_seen: None,
         }
@@ -4544,10 +4674,14 @@ mod tests {
         draft.upload_limit = "512".to_owned();
         draft.stop_ratio = "1.5".to_owned();
         draft.pause_on_complete = true;
+        draft.queue_limit = "3".to_owned();
+        draft.listen_port = "51413".to_owned();
+        draft.proxy_url = "socks5://127.0.0.1:1080".to_owned();
+        draft.upnp = false;
         let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
         state.settings = Some(draft);
         state.update = UpdateView::UpToDate;
-        let mut h = harness(state, (1000.0, 900.0));
+        let mut h = harness(state, (1000.0, 1360.0));
         h.run();
         h.get_by_role_and_label(Role::Label, "Настройки");
         h.get_by_label("Русский");
@@ -4559,6 +4693,10 @@ mod tests {
         h.get_by_role_and_label(Role::TextInput, "Ограничение скачивания");
         h.get_by_role_and_label(Role::TextInput, "Ограничение отдачи");
         h.get_by_role_and_label(Role::TextInput, "Остановить отдачу после ratio");
+        h.get_by_role_and_label(Role::TextInput, "Одновременно скачивать");
+        h.get_by_role_and_label(Role::TextInput, "Порт прослушивания");
+        h.get_by_role_and_label(Role::TextInput, "SOCKS5-прокси");
+        h.get_by_label("Пробрасывать порт через UPnP");
 
         h.get_by_label("English").click();
         h.run();
@@ -4576,6 +4714,8 @@ mod tests {
         h.run();
         assert!(h.state().ui.settings.as_ref().unwrap().start_with_windows);
 
+        h.get_by_label("Проверить обновления").scroll_to_me();
+        h.run();
         h.get_by_label("Проверить обновления").click();
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
@@ -4596,6 +4736,10 @@ mod tests {
         assert_eq!(saved.download_limit, "2048");
         assert_eq!(saved.stop_ratio, "1.5");
         assert!(saved.pause_on_complete);
+        assert_eq!(saved.queue_limit, "3");
+        assert_eq!(saved.listen_port, "51413");
+        assert_eq!(saved.proxy_url, "socks5://127.0.0.1:1080");
+        assert!(!saved.upnp);
 
         h.get_by_label("Отмена").click();
         h.run();
@@ -4611,10 +4755,12 @@ mod tests {
         state.update = UpdateView::Failed {
             message: "Не удалось проверить обновления".to_owned(),
         };
-        let mut h = harness(state, (1000.0, 900.0));
+        let mut h = harness(state, (1000.0, 1320.0));
         h.run();
         h.get_by_label("Проверьте числа");
         h.get_by_label("Не удалось проверить обновления");
+        h.get_by_label("Проверить обновления").scroll_to_me();
+        h.run();
         h.get_by_label("Проверить обновления").click();
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
@@ -4628,7 +4774,9 @@ mod tests {
             version: "0.2.0".to_owned(),
             size: 1234,
         };
-        let mut h = harness(state, (1000.0, 900.0));
+        let mut h = harness(state, (1000.0, 1320.0));
+        h.run();
+        h.query_all_by_label("Обновить").last().unwrap().scroll_to_me();
         h.run();
         h.query_all_by_label("Обновить").last().unwrap().click();
         h.run();

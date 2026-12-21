@@ -15,7 +15,9 @@ use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
 use rustload::i18n::system_language;
 use rustload::ipc::{forward_with_retry, start_ipc_server};
 use rustload::paths::Paths;
-use rustload::store::{BehaviorSettings, Config, SpeedSettings, load_config, system_theme};
+use rustload::store::{
+    BehaviorSettings, Config, NetworkSettings, SpeedSettings, load_config, system_theme,
+};
 use rustload::tray::Tray;
 use rustload::tuning::{TuningProfile, probe_hardware};
 
@@ -140,6 +142,7 @@ fn run() -> Result<()> {
         language: system_language(),
         speed: SpeedSettings::default(),
         behavior: BehaviorSettings::default(),
+        network: NetworkSettings::default(),
         window: None,
         whats_new_seen: None,
     };
@@ -205,6 +208,7 @@ fn run() -> Result<()> {
                     download_dir,
                     tuning,
                     speed: config.speed.clone(),
+                    network: config.network.clone(),
                     language: config.language,
                 },
                 on_update,

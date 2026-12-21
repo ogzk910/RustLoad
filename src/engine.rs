@@ -27,8 +27,8 @@ use crate::model::{
 };
 use crate::paths::{check_download_dir_ready, validate_writable_dir};
 use crate::store::{
-    PersistedState, SpeedSettings, TorrentRecord, cache_torrent, load_state, read_cached_torrent,
-    remove_cached_torrent, save_state,
+    NetworkSettings, PersistedState, SpeedSettings, TorrentRecord, cache_torrent, load_state,
+    read_cached_torrent, remove_cached_torrent, save_state,
 };
 use crate::tuning::TuningProfile;
 
@@ -41,6 +41,7 @@ pub struct EngineConfig {
     pub download_dir: PathBuf,
     pub tuning: TuningProfile,
     pub speed: SpeedSettings,
+    pub network: NetworkSettings,
     pub language: Language,
 }
 
@@ -420,6 +421,7 @@ struct Engine {
     download_dir: PathBuf,
     tuning: TuningProfile,
     speed: SpeedSettings,
+    network: NetworkSettings,
     language: Language,
     session: Option<Arc<Session>>,
     rows: Vec<Row>,
@@ -458,6 +460,7 @@ async fn run_engine(
         download_dir: cfg.download_dir,
         tuning: cfg.tuning,
         speed: cfg.speed.sanitized(),
+        network: cfg.network.sanitized(),
         language: cfg.language,
         session: None,
         rows: Vec::new(),
@@ -539,6 +542,7 @@ fn session_options(
     cfg_dir: &Path,
     tuning: &TuningProfile,
     speed: &SpeedSettings,
+    network: &NetworkSettings,
     port: u16,
 ) -> SessionOptions {
     SessionOptions {
@@ -559,11 +563,11 @@ fn session_options(
         listen: Some(ListenerOptions {
             mode: ListenerMode::TcpAndUtp,
             listen_addr: SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-            enable_upnp_port_forwarding: true,
+            enable_upnp_port_forwarding: network.upnp,
             ..Default::default()
         }),
         connect: Some(ConnectionOptions {
-            proxy_url: None,
+            proxy_url: network.proxy_url.clone(),
             enable_tcp: true,
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(Duration::from_secs(tuning.connect_timeout_secs)),
@@ -593,30 +597,63 @@ async fn open_session(
     data_dir: &Path,
     tuning: &TuningProfile,
     speed: &SpeedSettings,
-) -> Result<Arc<Session>> {
+    network: &NetworkSettings,
+) -> Result<(Arc<Session>, Option<u16>)> {
     // The session's default output folder is never used: every torrent gets
     // its own personal folder via AddTorrentOptions.output_folder.
+    if let Some(preferred) = network.listen_port {
+        return match Session::new_with_opts(
+            data_dir.to_path_buf(),
+            session_options(data_dir, tuning, speed, network, preferred),
+        )
+        .await
+        {
+            Ok(session) => Ok((session, None)),
+            Err(first) => {
+                warn!(
+                    error = %short_error(&first),
+                    port = preferred,
+                    "configured port unavailable, retrying with a free port"
+                );
+                let session = Session::new_with_opts(
+                    data_dir.to_path_buf(),
+                    session_options(data_dir, tuning, speed, network, 0),
+                )
+                .await
+                .with_context(|| format!("не удалось открыть порт {preferred}: {}", short_error(&first)))?;
+                Ok((session, Some(preferred)))
+            }
+        };
+    }
     match Session::new_with_opts(
         data_dir.to_path_buf(),
-        session_options(data_dir, tuning, speed, 42413),
+        session_options(data_dir, tuning, speed, network, 42413),
     )
     .await
     {
-        Ok(session) => Ok(session),
+        Ok(session) => Ok((session, None)),
         Err(first) => {
             warn!(error = %short_error(&first), "port 42413 unavailable, retrying with a free port");
-            Session::new_with_opts(
+            let session = Session::new_with_opts(
                 data_dir.to_path_buf(),
-                session_options(data_dir, tuning, speed, 0),
+                session_options(data_dir, tuning, speed, network, 0),
             )
             .await
-            .with_context(|| format!("не удалось открыть порт 42413: {}", short_error(&first)))
+            .with_context(|| format!("не удалось открыть порт 42413: {}", short_error(&first)))?;
+            Ok((session, None))
         }
     }
 }
 
 fn unknown_error() -> anyhow::Error {
     anyhow::anyhow!("торрент не был добавлен")
+}
+
+fn port_busy_banner(lang: Language, port: u16) -> Banner {
+    Banner::error(match lang {
+        Language::Russian => format!("Порт {port} занят, используется свободный порт"),
+        Language::English => format!("Port {port} is busy, using a free port instead"),
+    })
 }
 
 async fn add_torrent_to_session(
@@ -747,21 +784,25 @@ impl Engine {
             return;
         }
 
-        let session = match open_session(&self.data_dir, &self.tuning, &self.speed).await {
-            Ok(session) => session,
-            Err(err) => {
-                self.set_fatal(
-                    pick(
-                        self.language,
-                        "Не удалось запустить загрузчик",
-                        "Could not start the engine",
-                    ),
-                    short_error(&err),
-                    false,
-                );
-                return;
-            }
-        };
+        let (session, busy_port) =
+            match open_session(&self.data_dir, &self.tuning, &self.speed, &self.network).await {
+                Ok(opened) => opened,
+                Err(err) => {
+                    self.set_fatal(
+                        pick(
+                            self.language,
+                            "Не удалось запустить загрузчик",
+                            "Could not start the engine",
+                        ),
+                        short_error(&err),
+                        false,
+                    );
+                    return;
+                }
+            };
+        if let Some(port) = busy_port {
+            self.banner = Some(port_busy_banner(self.language, port));
+        }
 
         let mut restored: HashMap<String, ManagedHandle> = session.with_torrents(|iter| {
             iter.map(|(_, handle)| (handle.info_hash().as_string(), handle.clone()))
@@ -1054,8 +1095,11 @@ impl Engine {
             return Ok(session.clone());
         }
         self.wants_session = true;
-        match open_session(&self.data_dir, &self.tuning, &self.speed).await {
-            Ok(session) => {
+        match open_session(&self.data_dir, &self.tuning, &self.speed, &self.network).await {
+            Ok((session, busy_port)) => {
+                if let Some(port) = busy_port {
+                    self.banner = Some(port_busy_banner(self.language, port));
+                }
                 self.session = Some(session.clone());
                 Ok(session)
             }
@@ -1875,6 +1919,7 @@ mod tests {
             download_dir: downloads.to_path_buf(),
             tuning: tuning_for_test(),
             speed: SpeedSettings::default(),
+            network: NetworkSettings::default(),
             language: Language::Russian,
         }
     }
@@ -2660,7 +2705,13 @@ mod tests {
             upload_limit_kbps: 256,
             ..Default::default()
         };
-        let opts = session_options(Path::new("."), &tuning, &speed, 0);
+        let opts = session_options(
+            Path::new("."),
+            &tuning,
+            &speed,
+            &NetworkSettings::default(),
+            0,
+        );
         assert_eq!(
             opts.ratelimits.download_bps.map(|v| v.get()),
             Some(1024 * 1024)
@@ -2682,6 +2733,31 @@ mod tests {
             peer_opts.connect_timeout,
             Some(Duration::from_secs(tuning.connect_timeout_secs))
         );
+    }
+
+    #[test]
+    fn session_options_apply_network_settings() {
+        let tuning = tuning_for_test();
+        let speed = SpeedSettings::default();
+        let network = NetworkSettings {
+            listen_port: Some(51413),
+            proxy_url: Some("socks5://user:pass@127.0.0.1:1080".to_owned()),
+            upnp: false,
+        };
+        let opts = session_options(Path::new("."), &tuning, &speed, &network, 51413);
+        let listen = opts.listen.expect("listen options");
+        assert_eq!(listen.enable_upnp_port_forwarding, false);
+        assert_eq!(listen.listen_addr.port(), 51413);
+        let connect = opts.connect.expect("connect options");
+        assert_eq!(
+            connect.proxy_url.as_deref(),
+            Some("socks5://user:pass@127.0.0.1:1080")
+        );
+        let auto = NetworkSettings::default();
+        let opts = session_options(Path::new("."), &tuning, &speed, &auto, 42413);
+        let listen = opts.listen.expect("listen options");
+        assert!(listen.enable_upnp_port_forwarding);
+        assert!(opts.connect.and_then(|c| c.proxy_url).is_none());
     }
 
     #[test]

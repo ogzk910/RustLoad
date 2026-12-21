@@ -20,6 +20,42 @@ pub struct SpeedSettings {
     pub upload_limit_kbps: u32,
     pub stop_seed_ratio: Option<f64>,
     pub pause_on_complete: bool,
+    /// 0 means unlimited. Limits how many unfinished downloads run at once.
+    pub max_active_downloads: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// None uses 42413, then any free port. Some(port) uses that exact port first.
+    pub listen_port: Option<u16>,
+    /// Optional socks5://[user:pass@]host:port proxy for peers and trackers.
+    pub proxy_url: Option<String>,
+    pub upnp: bool,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            listen_port: None,
+            proxy_url: None,
+            upnp: true,
+        }
+    }
+}
+
+impl NetworkSettings {
+    pub fn sanitized(mut self) -> Self {
+        if self.listen_port == Some(0) {
+            self.listen_port = None;
+        }
+        self.proxy_url = self
+            .proxy_url
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
 }
 
 impl SpeedSettings {
@@ -29,6 +65,7 @@ impl SpeedSettings {
         {
             self.stop_seed_ratio = None;
         }
+        self.max_active_downloads = self.max_active_downloads.min(100);
         self
     }
 }
@@ -60,6 +97,8 @@ pub struct Config {
     pub speed: SpeedSettings,
     #[serde(default)]
     pub behavior: BehaviorSettings,
+    #[serde(default)]
+    pub network: NetworkSettings,
     #[serde(default)]
     pub window: Option<WindowPlacement>,
     #[serde(default)]
@@ -252,6 +291,7 @@ mod tests {
             language: Language::Russian,
             speed: SpeedSettings::default(),
             behavior: BehaviorSettings::default(),
+            network: NetworkSettings::default(),
             window: None,
             whats_new_seen: None,
         }
@@ -295,8 +335,51 @@ mod tests {
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         assert_eq!(loaded.language, system_language());
         assert_eq!(loaded.speed, SpeedSettings::default());
+        assert_eq!(loaded.speed.max_active_downloads, 0);
+        assert_eq!(loaded.network, NetworkSettings::default());
+        assert!(loaded.network.upnp);
+        assert_eq!(loaded.network.listen_port, None);
+        assert_eq!(loaded.network.proxy_url, None);
         assert_eq!(loaded.behavior, BehaviorSettings::default());
         assert!(loaded.window.is_none());
+    }
+
+    #[test]
+    fn network_and_queue_settings_roundtrip_and_sanitize() {
+        let tmp = TempDir::new("store-network");
+        let defaults = config(tmp.path().join("downloads"), ThemeChoice::Dark);
+        let mut cfg = config(tmp.path().join("downloads"), ThemeChoice::Dark);
+        cfg.speed.max_active_downloads = 2;
+        cfg.network = NetworkSettings {
+            listen_port: Some(51413),
+            proxy_url: Some("  socks5://user:pass@127.0.0.1:1080  ".to_owned()),
+            upnp: false,
+        };
+        save_config(tmp.path(), &cfg).unwrap();
+        let loaded = load_config(tmp.path(), defaults);
+        assert_eq!(loaded.speed.max_active_downloads, 2);
+        assert_eq!(loaded.network.listen_port, Some(51413));
+        let network = loaded.network.clone().sanitized();
+        assert_eq!(
+            network.proxy_url.as_deref(),
+            Some("socks5://user:pass@127.0.0.1:1080")
+        );
+        assert!(!loaded.network.upnp);
+
+        let clamped = SpeedSettings {
+            max_active_downloads: 999,
+            ..SpeedSettings::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.max_active_downloads, 100);
+        let sanitized = NetworkSettings {
+            listen_port: Some(0),
+            proxy_url: Some("   ".to_owned()),
+            upnp: true,
+        }
+        .sanitized();
+        assert_eq!(sanitized.listen_port, None);
+        assert_eq!(sanitized.proxy_url, None);
     }
 
     #[test]
