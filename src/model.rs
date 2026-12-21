@@ -8,6 +8,7 @@ pub enum TorrentStatus {
     SearchingPeers,
     Downloading,
     Seeding,
+    Queued,
     Paused,
     Completed,
     Error(String),
@@ -278,6 +279,7 @@ mod tests {
         v.upload_speed_bps = 2048;
         assert!((v.ratio() - 1.5).abs() < f64::EPSILON);
         assert!(!TorrentStatus::Seeding.is_active());
+        assert!(!TorrentStatus::Queued.is_active());
     }
 
     #[test]

@@ -1889,6 +1889,15 @@ fn row_meta(view: &TorrentView, pal: &Palette, lang: Language) -> (String, Color
                 ),
             }
         }
+        TorrentStatus::Queued => (
+            pick(
+                lang,
+                "Ждёт своей очереди",
+                "Waiting for a free slot",
+            )
+            .to_owned(),
+            pal.text_muted,
+        ),
         TorrentStatus::Paused => (
             of_total(view.progress_bytes, view.total_bytes, lang),
             pal.text_muted,
@@ -1907,6 +1916,11 @@ fn row_status_visual(view: &TorrentView, pal: &Palette) -> (Icon, Color32, Color
         ),
         TorrentStatus::Connecting => (Icon::Download, pal.text_muted, alpha(pal.text_muted, 18)),
         TorrentStatus::Seeding => (Icon::Upload, pal.success, alpha(pal.success, 28)),
+        TorrentStatus::Queued => (
+            Icon::Download,
+            pal.text_muted,
+            alpha(pal.text_muted, 18),
+        ),
         TorrentStatus::Paused => (
             Icon::Pause,
             pal.text_secondary,
@@ -2098,6 +2112,16 @@ fn draw_row(
             None,
             None,
         ),
+        TorrentStatus::Queued => text_node(
+            ui,
+            right_rect,
+            pick(lang, "В очереди", "Queued"),
+            theme::font(FontWeight::Medium, 16.0),
+            pal.text_secondary,
+            Align2::RIGHT_CENTER,
+            None,
+            None,
+        ),
     }
 
     let hash = view.info_hash.clone();
@@ -2110,6 +2134,7 @@ fn draw_row(
     match &view.status {
         TorrentStatus::Downloading
         | TorrentStatus::Seeding
+        | TorrentStatus::Queued
         | TorrentStatus::SearchingPeers
         | TorrentStatus::Connecting => {
             buttons.push((Icon::Pause, label_pause, RowAction::Pause(hash.clone())));
@@ -2220,6 +2245,7 @@ fn draw_row(
             (pal.accent_fill, Some(pal.accent_fill), view.fraction())
         }
         TorrentStatus::Completed | TorrentStatus::Seeding => (pal.success, None, 1.0),
+        TorrentStatus::Queued => (pal.rail_track, None, view.fraction()),
         TorrentStatus::Paused => (pal.text_muted, Some(pal.text_muted), view.fraction()),
         TorrentStatus::Connecting | TorrentStatus::Error(_) => (pal.rail_track, None, 0.0),
     };
@@ -4448,6 +4474,19 @@ mod tests {
         row
     }
 
+    fn queued_row() -> TorrentView {
+        view(
+            "queue",
+            "slackware-15.0-install-dvd.iso",
+            TorrentStatus::Queued,
+            150 * 1024 * 1024,
+            620 * 1024 * 1024,
+            0,
+            0,
+            None,
+        )
+    }
+
     fn sample_speed_history() -> VecDeque<u64> {
         let mib = 1024.0 * 1024.0;
         (0..160)
@@ -4498,6 +4537,7 @@ mod tests {
         vec![
             downloading_row(),
             seeding_row(),
+            queued_row(),
             view(
                 "b",
                 "ubuntu-24.04.3-live-server-amd64.iso",
@@ -4580,7 +4620,7 @@ mod tests {
     fn rows_show_all_states_and_actions() {
         let mut h = harness(
             UiState::new(base_snapshot(sample_rows()), ThemeMode::Dark),
-            (1000.0, 1360.0),
+            (1000.0, 1500.0),
         );
         h.run();
         assert_eq!(h.query_all_by_label("24,8").count(), 2);
@@ -4591,6 +4631,8 @@ mod tests {
             format_bytes_lang(seeding_row().uploaded_bytes, Language::Russian)
         );
         h.get_by_label(&seed_meta);
+        h.get_by_label("В очереди");
+        h.get_by_label("Ждёт своей очереди");
         h.get_by_label("42%");
         h.get_by_label("Ищем пиров");
         assert!(h.query_all_by_label("Пауза").count() >= 2);
@@ -4602,7 +4644,7 @@ mod tests {
         h.get_by_label("Ошибка");
         h.get_by_label("Диск переполнен");
         h.get_by_label("Подключаемся");
-        h.get_by_label("7 загрузок");
+        h.get_by_label("8 загрузок");
         h.get_by_label("всего 24,8 МБ/с");
 
         h.query_all_by_label("Пауза").next().unwrap().click();

@@ -354,6 +354,74 @@ fn owned_folder_for_delete(
     Ok(abs_folder)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueAction {
+    None,
+    Pause,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueueCandidate {
+    is_candidate: bool,
+    active: bool,
+    order: u64,
+}
+
+/// Chooses which unfinished downloads should run under `limit` (0 = unlimited).
+/// Active downloads keep their slots, oldest first; freed slots go to waiting
+/// downloads in FIFO order so a newly added torrent never preempts an active one.
+fn plan_queue(limit: u32, rows: &[QueueCandidate]) -> Vec<QueueAction> {
+    let limit = if limit == 0 {
+        usize::MAX
+    } else {
+        limit as usize
+    };
+    let mut active: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.is_candidate && row.active)
+        .map(|(idx, _)| idx)
+        .collect();
+    active.sort_by_key(|&idx| rows[idx].order);
+
+    let mut allowed = vec![false; rows.len()];
+    let used = active.len().min(limit);
+    for &idx in active.iter().take(limit) {
+        allowed[idx] = true;
+    }
+
+    let mut waiting: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.is_candidate && !row.active)
+        .map(|(idx, _)| idx)
+        .collect();
+    waiting.sort_by_key(|&idx| rows[idx].order);
+    for &idx in waiting.iter().take(limit.saturating_sub(used)) {
+        allowed[idx] = true;
+    }
+
+    rows.iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            if !row.is_candidate {
+                QueueAction::None
+            } else if allowed[idx] {
+                if row.active {
+                    QueueAction::None
+                } else {
+                    QueueAction::Resume
+                }
+            } else if row.active {
+                QueueAction::Pause
+            } else {
+                QueueAction::None
+            }
+        })
+        .collect()
+}
+
 struct Row {
     record: TorrentRecord,
     handle: Option<ManagedHandle>,
@@ -362,6 +430,8 @@ struct Row {
     folder_exists: bool,
     folder_checked_at: Instant,
     auto_paused: bool,
+    queued: bool,
+    queue_order: u64,
 }
 
 struct PendingFile {
@@ -432,6 +502,7 @@ struct Engine {
     wake_seq: u64,
     ui_hidden: bool,
     wants_session: bool,
+    next_queue_order: u64,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 }
@@ -471,6 +542,7 @@ async fn run_engine(
         wake_seq: 0,
         ui_hidden: false,
         wants_session: false,
+        next_queue_order: 0,
         snapshot,
         on_update,
     };
@@ -810,8 +882,10 @@ impl Engine {
         });
         let mut state_changed = false;
         let mut rows: Vec<Row> = Vec::new();
+        let persisted_len = persisted.torrents.len() as u64;
+        let mut next_order = persisted_len + 1;
 
-        for mut record in persisted.torrents {
+        for (persisted_index, mut record) in persisted.torrents.into_iter().enumerate() {
             let existing = restored.remove(&record.info_hash);
             let mut handle: Option<ManagedHandle> = existing;
             let mut restore_error: Option<String> = None;
@@ -897,13 +971,6 @@ impl Engine {
                     if let Err(err) = session.pause(current).await {
                         warn!(error = %short_error(&err), "failed to pause restored torrent");
                     }
-                } else if !record.paused
-                    && !record.had_error
-                    && restore_error.is_none()
-                    && is_paused
-                    && let Err(err) = session.unpause(current).await
-                {
-                    warn!(error = %short_error(&err), "failed to resume restored torrent");
                 }
             }
 
@@ -927,6 +994,8 @@ impl Engine {
                 folder_exists,
                 folder_checked_at: Instant::now(),
                 auto_paused,
+                queued: false,
+                queue_order: persisted_len - persisted_index as u64,
             });
         }
 
@@ -952,12 +1021,17 @@ impl Engine {
                 folder_exists,
                 folder_checked_at: Instant::now(),
                 auto_paused: false,
+                queued: false,
+                queue_order: next_order,
             });
+            next_order += 1;
             state_changed = true;
         }
 
         self.rows = rows;
         self.session = Some(session);
+        self.next_queue_order = next_order;
+        self.reconcile_queue().await;
         if state_changed {
             self.save_rows();
         }
@@ -1053,6 +1127,7 @@ impl Engine {
                 if let Some(session) = &self.session {
                     apply_session_limits(session, &self.speed);
                 }
+                self.reconcile_queue().await;
                 self.publish_snapshot();
             }
             EngineCommand::SetUiHidden(hidden) => {
@@ -1130,7 +1205,67 @@ impl Engine {
 
     async fn tick(&mut self) {
         self.apply_auto_pauses().await;
+        self.reconcile_queue().await;
         self.publish_snapshot();
+    }
+
+    async fn reconcile_queue(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let states: Vec<QueueCandidate> = self
+            .rows
+            .iter()
+            .map(|row| {
+                let (is_candidate, active) = match &row.handle {
+                    Some(handle) => {
+                        let stats = handle.stats();
+                        let is_error = matches!(stats.state, TorrentStatsState::Error);
+                        let is_candidate = !row.record.paused
+                            && !row.auto_paused
+                            && !stats.finished
+                            && !row.record.had_error
+                            && row.restore_error.is_none()
+                            && !is_error;
+                        let active = matches!(
+                            stats.state,
+                            TorrentStatsState::Live
+                                | TorrentStatsState::Initializing { paused: false }
+                        );
+                        (is_candidate, active)
+                    }
+                    None => (false, false),
+                };
+                QueueCandidate {
+                    is_candidate,
+                    active,
+                    order: row.queue_order,
+                }
+            })
+            .collect();
+        let actions = plan_queue(self.speed.max_active_downloads, &states);
+        for (idx, action) in actions.into_iter().enumerate() {
+            let Some(handle) = self.rows[idx].handle.clone() else {
+                self.rows[idx].queued = false;
+                continue;
+            };
+            match action {
+                QueueAction::Pause => match session.pause(&handle).await {
+                    Ok(()) => self.rows[idx].queued = true,
+                    Err(err) => warn!(error = %short_error(&err), "failed to queue torrent"),
+                },
+                QueueAction::Resume => match session.unpause(&handle).await {
+                    Ok(()) => self.rows[idx].queued = false,
+                    Err(err) => {
+                        warn!(error = %short_error(&err), "failed to start queued torrent");
+                        self.rows[idx].queued = true;
+                    }
+                },
+                QueueAction::None => {
+                    self.rows[idx].queued = states[idx].is_candidate && !states[idx].active;
+                }
+            }
+        }
     }
 
     async fn apply_auto_pauses(&mut self) {
@@ -1182,30 +1317,31 @@ impl Engine {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| !row.record.paused)
+            .map(|(idx, _)| idx)
+            .collect();
         let mut changed = false;
-        for row in &mut self.rows {
-            if row.record.paused {
-                continue;
-            }
-            let Some(handle) = row.handle.clone() else {
+        for idx in indices {
+            let Some(handle) = self.rows[idx].handle.clone() else {
                 continue;
             };
             let active = matches!(
                 handle.stats().state,
                 TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
             );
-            if !active {
+            if active
+                && let Err(err) = session.pause(&handle).await
+            {
+                warn!(error = %short_error(&err), "failed to pause torrent");
                 continue;
             }
-            match session.pause(&handle).await {
-                Ok(()) => {
-                    row.record.paused = true;
-                    changed = true;
-                }
-                Err(err) => {
-                    warn!(error = %short_error(&err), "failed to pause torrent");
-                }
-            }
+            self.rows[idx].record.paused = true;
+            self.rows[idx].queued = false;
+            changed = true;
         }
         if changed {
             self.save_rows();
@@ -1216,38 +1352,45 @@ impl Engine {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.record.paused)
+            .map(|(idx, _)| idx)
+            .collect();
         let mut changed = false;
-        for row in &mut self.rows {
-            if !row.record.paused {
-                continue;
-            }
-            let Some(handle) = row.handle.clone() else {
+        for idx in indices {
+            let Some(handle) = self.rows[idx].handle.clone() else {
                 continue;
             };
             let stats = handle.stats();
             // Completed torrents paused by the seeding rules or by "pause on
             // complete" stay stopped so "Resume all" cannot bypass them.
+            if stats.finished && self.rows[idx].auto_paused {
+                continue;
+            }
             if stats.finished {
-                continue;
-            }
-            let paused = matches!(
-                stats.state,
-                TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
-            );
-            if !paused {
-                continue;
-            }
-            match session.unpause(&handle).await {
-                Ok(()) => {
-                    row.record.paused = false;
-                    changed = true;
+                match session.unpause(&handle).await {
+                    Ok(()) => {
+                        self.rows[idx].record.paused = false;
+                        self.rows[idx].auto_paused = false;
+                        self.rows[idx].queued = false;
+                        changed = true;
+                    }
+                    Err(err) => {
+                        warn!(error = %short_error(&err), "failed to resume torrent");
+                    }
                 }
-                Err(err) => {
-                    warn!(error = %short_error(&err), "failed to resume torrent");
-                }
+            } else {
+                self.rows[idx].record.paused = false;
+                self.rows[idx].auto_paused = false;
+                self.rows[idx].queued = false;
+                changed = true;
             }
         }
         if changed {
+            self.reconcile_queue().await;
             self.save_rows();
         }
     }
@@ -1499,6 +1642,8 @@ impl Engine {
                         download_root: Some(root.clone()),
                         only_files,
                     };
+                    let queue_order = self.next_queue_order;
+                    self.next_queue_order += 1;
                     self.rows.insert(
                         0,
                         Row {
@@ -1509,6 +1654,8 @@ impl Engine {
                             folder_exists: true,
                             folder_checked_at: Instant::now(),
                             auto_paused: false,
+                            queued: false,
+                            queue_order,
                         },
                     );
                     added = true;
@@ -1522,6 +1669,7 @@ impl Engine {
             }
         }
         if added {
+            self.reconcile_queue().await;
             self.save_rows();
         }
         if !failed.is_empty() {
@@ -1563,15 +1711,23 @@ impl Engine {
         let Some(session) = self.session.clone() else {
             return;
         };
-        match session.pause(&handle).await {
-            Ok(()) => {
-                self.rows[idx].record.paused = true;
-                self.save_rows();
-            }
-            Err(err) => {
-                warn!(error = %short_error(&err), "failed to pause torrent");
+        let active = matches!(
+            handle.stats().state,
+            TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+        );
+        if active {
+            match session.pause(&handle).await {
+                Ok(()) => {}
+                Err(err) => {
+                    warn!(error = %short_error(&err), "failed to pause torrent");
+                    return;
+                }
             }
         }
+        self.rows[idx].record.paused = true;
+        self.rows[idx].queued = false;
+        self.save_rows();
+        self.reconcile_queue().await;
     }
 
     async fn resume(&mut self, info_hash: &str) {
@@ -1584,14 +1740,22 @@ impl Engine {
         let Some(session) = self.session.clone() else {
             return;
         };
-        match session.unpause(&handle).await {
-            Ok(()) => {
-                self.rows[idx].record.paused = false;
-                self.save_rows();
+        let finished = handle.stats().finished;
+        if finished {
+            match session.unpause(&handle).await {
+                Ok(()) => {
+                    self.rows[idx].record.paused = false;
+                    self.rows[idx].auto_paused = false;
+                    self.rows[idx].queued = false;
+                    self.save_rows();
+                }
+                Err(err) => warn!(error = %short_error(&err), "failed to resume torrent"),
             }
-            Err(err) => {
-                warn!(error = %short_error(&err), "failed to resume torrent");
-            }
+        } else {
+            self.rows[idx].record.paused = false;
+            self.rows[idx].auto_paused = false;
+            self.reconcile_queue().await;
+            self.save_rows();
         }
     }
 
@@ -1648,6 +1812,8 @@ impl Engine {
             warn!(error = %short_error(&err), "failed to delete failed torrent before retry");
         }
 
+        let retry_order = self.next_queue_order;
+        self.next_queue_order += 1;
         match add_torrent_to_session(
             &session,
             &Bytes::from(bytes),
@@ -1663,7 +1829,11 @@ impl Engine {
                 row.restore_error = None;
                 row.record.had_error = false;
                 row.record.paused = false;
+                row.auto_paused = false;
+                row.queued = false;
+                row.queue_order = retry_order;
                 self.banner = None;
+                self.reconcile_queue().await;
                 self.save_rows();
             }
             Err(err) => {
@@ -1700,6 +1870,7 @@ impl Engine {
         if let Err(err) = remove_cached_torrent(&self.data_dir, &removed.record) {
             warn!(error = %short_error(&err), "refused to delete torrent cache");
         }
+        self.reconcile_queue().await;
         self.save_rows();
         let lang = self.language;
         if delete_files {
@@ -1765,6 +1936,11 @@ impl Engine {
                         }
                     }
                     let status = match stats.state {
+                        TorrentStatsState::Initializing { paused: true } | TorrentStatsState::Paused
+                            if row.queued =>
+                        {
+                            TorrentStatus::Queued
+                        }
                         TorrentStatsState::Initializing { paused: true } => TorrentStatus::Paused,
                         TorrentStatsState::Initializing { paused: false } => {
                             TorrentStatus::Connecting
@@ -2719,6 +2895,241 @@ mod tests {
         handle.send(EngineCommand::Wake);
         wait_until(&handle, Duration::from_secs(10), |s| s.wake_seq >= 1);
         handle.shutdown();
+    }
+
+    #[test]
+    fn queue_planner_keeps_active_and_fills_fifo() {
+        let c = |is_candidate: bool, active: bool, order: u64| QueueCandidate {
+            is_candidate,
+            active,
+            order,
+        };
+        let rows = [
+            c(true, false, 3),
+            c(true, true, 1),
+            c(true, false, 2),
+            c(false, true, 0),
+        ];
+        assert_eq!(
+            plan_queue(1, &rows),
+            vec![
+                QueueAction::None,
+                QueueAction::None,
+                QueueAction::None,
+                QueueAction::None
+            ]
+        );
+        assert_eq!(
+            plan_queue(2, &rows),
+            vec![
+                QueueAction::None,
+                QueueAction::None,
+                QueueAction::Resume,
+                QueueAction::None
+            ]
+        );
+        assert_eq!(
+            plan_queue(0, &rows),
+            vec![
+                QueueAction::Resume,
+                QueueAction::None,
+                QueueAction::Resume,
+                QueueAction::None
+            ]
+        );
+
+        let two_active = [c(true, true, 5), c(true, true, 2), c(true, false, 1)];
+        assert_eq!(
+            plan_queue(1, &two_active),
+            vec![
+                QueueAction::Pause,
+                QueueAction::None,
+                QueueAction::None
+            ]
+        );
+        assert_eq!(
+            plan_queue(2, &two_active),
+            vec![
+                QueueAction::None,
+                QueueAction::None,
+                QueueAction::None
+            ]
+        );
+        assert_eq!(
+            plan_queue(3, &two_active),
+            vec![
+                QueueAction::None,
+                QueueAction::None,
+                QueueAction::Resume
+            ]
+        );
+    }
+
+    async fn spawn_test_seeder(
+        root: &std::path::Path,
+        name: &str,
+        file_name: &str,
+        payload: &[u8],
+        tracker_addr: SocketAddr,
+        peers: &Arc<Mutex<Vec<SocketAddr>>>,
+    ) -> (Vec<u8>, String, Arc<Session>) {
+        std::fs::create_dir_all(root).unwrap();
+        write_file(&root.join(file_name), payload);
+        let res = librqbit::create_torrent(
+            root,
+            librqbit::CreateTorrentOptions {
+                name: Some(name),
+                trackers: vec![format!("http://{tracker_addr}/announce")],
+                piece_length: Some(16384),
+            },
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap();
+        let bytes = res.as_bytes().unwrap().to_vec();
+        let info_hash = res.info_hash().as_string();
+        let session = Session::new_with_opts(
+            root.to_path_buf(),
+            SessionOptions {
+                dht: None,
+                persistence: None,
+                fastresume: false,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    enable_upnp_port_forwarding: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let handle = session
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    output_folder: Some(root.to_string_lossy().into_owned()),
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        handle.wait_until_initialized().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.stats().finished && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(handle.stats().finished, "test seeder did not finish checking");
+        let addr = session.listen_addr().expect("seeder listen addr");
+        peers.lock().unwrap().push(addr);
+        (bytes, info_hash, session)
+    }
+
+    #[test]
+    fn queue_limit_one_runs_second_when_first_finishes() {
+        let tmp = TempDir::new("engine-queue");
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let tracker = Tracker::start(peers.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let payload_a = vec![0x1bu8; 96 * 1024];
+        let payload_b = vec![0x2du8; 96 * 1024];
+        let (bytes_a, hash_a, seed_a, bytes_b, hash_b, seed_b) = rt.block_on(async {
+            let (bytes_a, hash_a, seed_a) = spawn_test_seeder(
+                &tmp.join("seed-a"),
+                "Queue A",
+                "a.bin",
+                &payload_a,
+                tracker.addr,
+                &peers,
+            )
+            .await;
+            let (bytes_b, hash_b, seed_b) = spawn_test_seeder(
+                &tmp.join("seed-b"),
+                "Queue B",
+                "b.bin",
+                &payload_b,
+                tracker.addr,
+                &peers,
+            )
+            .await;
+            (bytes_a, hash_a, seed_a, bytes_b, hash_b, seed_b)
+        });
+        let torrent_a = tmp.join("a.torrent");
+        let torrent_b = tmp.join("b.torrent");
+        write_file(&torrent_a, &bytes_a);
+        write_file(&torrent_b, &bytes_b);
+
+        let data = tmp.join("leech-data");
+        let downloads = tmp.join("leech-downloads");
+        let mut cfg = engine_config(&data, &downloads);
+        cfg.speed.max_active_downloads = 1;
+        let handle = EngineHandle::spawn(cfg, Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+        });
+        handle.send(EngineCommand::AddPaths(vec![torrent_a, torrent_b]));
+        wait_until(&handle, Duration::from_secs(10), |s| {
+            s.pending_add
+                .as_ref()
+                .is_some_and(|pending| pending.names.len() == 2)
+        });
+        handle.send(EngineCommand::ConfirmAdd);
+        let queued = wait_until(&handle, Duration::from_secs(30), |s| {
+            s.torrents.len() == 2
+                && s.torrents
+                    .iter()
+                    .any(|t| t.info_hash == hash_b && t.status == TorrentStatus::Queued)
+                && s.torrents
+                    .iter()
+                    .any(|t| t.info_hash == hash_a && t.status != TorrentStatus::Queued)
+        });
+        let row_b = queued
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == hash_b)
+            .unwrap();
+        let row_a = queued
+            .torrents
+            .iter()
+            .find(|t| t.info_hash == hash_a)
+            .unwrap();
+        assert_eq!(row_b.name, "Queue B");
+        assert_eq!(row_a.name, "Queue A");
+        assert!(queued.torrents.iter().all(|t| t.info_hash != hash_b
+            || t.name == "Queue B"));
+        let state = load_state(&data);
+        assert_eq!(state.torrents.len(), 2);
+        assert!(state.torrents.iter().all(|record| !record.paused));
+
+        let finished = wait_until(&handle, Duration::from_secs(60), |s| {
+            s.torrents.len() == 2 && s.torrents.iter().all(|t| is_finished(&t.status))
+        });
+        assert!(
+            finished
+                .torrents
+                .iter()
+                .all(|t| t.status == TorrentStatus::Seeding)
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("Queue A").join("a.bin")).unwrap(),
+            payload_a
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("Queue B").join("b.bin")).unwrap(),
+            payload_b
+        );
+        handle.shutdown();
+        rt.block_on(seed_a.stop());
+        rt.block_on(seed_b.stop());
+        drop(tracker);
     }
 
     #[test]
