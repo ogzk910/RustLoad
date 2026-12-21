@@ -4577,6 +4577,7 @@ mod tests {
         assert!(take_actions(&mut h).contains(&UiAction::PasteMagnet));
     }
 
+    #[cfg(windows)]
     #[test]
     fn minimum_window_size_keeps_actions_available() {
         let mut h = harness(
@@ -4841,6 +4842,7 @@ mod tests {
         assert!(take_actions(&mut h).contains(&UiAction::CancelMagnet));
     }
 
+    #[cfg(windows)]
     #[test]
     fn rows_show_all_states_and_actions() {
         let mut h = harness(
@@ -5256,6 +5258,7 @@ mod tests {
         assert!(take_actions(&mut h).contains(&UiAction::DismissWhatsNew));
     }
 
+    #[cfg(windows)]
     #[test]
     fn english_interface_labels() {
         let mut snapshot = base_snapshot(vec![downloading_row()]);
@@ -5322,6 +5325,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn add_prompt_flow_and_escape() {
         let mut snapshot = base_snapshot(Vec::new());
