@@ -70,11 +70,22 @@ impl SpeedSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct BehaviorSettings {
     pub start_with_windows: bool,
     pub start_minimized: bool,
+    pub auto_check_updates: bool,
+}
+
+impl Default for BehaviorSettings {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            start_minimized: false,
+            auto_check_updates: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -183,6 +194,27 @@ pub fn load_config(data_dir: &Path, defaults: Config) -> Config {
 pub fn save_config(data_dir: &Path, cfg: &Config) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(cfg).context("не удалось сериализовать конфиг")?;
     atomic_write(&data_dir.join("config.json"), &bytes)
+}
+
+/// Persists the update check preference written by the installer.
+pub fn set_auto_check_updates(
+    data_dir: &Path,
+    default_download_dir: &Path,
+    enabled: bool,
+) -> Result<()> {
+    let defaults = Config {
+        download_dir: default_download_dir.to_path_buf(),
+        theme: system_theme(),
+        language: system_language(),
+        speed: SpeedSettings::default(),
+        behavior: BehaviorSettings::default(),
+        network: NetworkSettings::default(),
+        window: None,
+        whats_new_seen: None,
+    };
+    let mut cfg = load_config(data_dir, defaults);
+    cfg.behavior.auto_check_updates = enabled;
+    save_config(data_dir, &cfg)
 }
 
 pub fn load_state(data_dir: &Path) -> PersistedState {
@@ -404,6 +436,41 @@ mod tests {
         assert_eq!(
             fs::read(tmp.join("state.json.bak")).unwrap(),
             b"{ broken json"
+        );
+    }
+
+    #[test]
+    fn auto_check_updates_defaults_on_and_can_be_disabled() {
+        let tmp = TempDir::new("store-update-setting");
+        write_file(
+            &tmp.join("config.json"),
+            br#"{"download_dir":"C:/Downloads/RustLoad","theme":"Dark","behavior":{"start_with_windows":false,"start_minimized":true}}"#,
+        );
+        let defaults = Config {
+            download_dir: tmp.path().join("fallback"),
+            theme: ThemeChoice::Dark,
+            language: Language::Russian,
+            speed: SpeedSettings::default(),
+            behavior: BehaviorSettings::default(),
+            network: NetworkSettings::default(),
+            window: None,
+            whats_new_seen: None,
+        };
+        let loaded = load_config(tmp.path(), defaults.clone());
+        assert!(loaded.behavior.auto_check_updates);
+        assert!(loaded.behavior.start_minimized);
+
+        set_auto_check_updates(tmp.path(), &defaults.download_dir, false).unwrap();
+        let reloaded = load_config(tmp.path(), defaults.clone());
+        assert!(!reloaded.behavior.auto_check_updates);
+        assert!(reloaded.behavior.start_minimized);
+
+        let fresh = TempDir::new("store-update-fresh");
+        set_auto_check_updates(fresh.path(), &defaults.download_dir, false).unwrap();
+        assert!(
+            !load_config(fresh.path(), defaults)
+                .behavior
+                .auto_check_updates
         );
     }
 

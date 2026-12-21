@@ -6,16 +6,14 @@ on:
       - "v*"
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
   release:
     name: Build and publish Windows installer
     runs-on: windows-latest
-    timeout-minutes: 45
-    env:
-      RUSTLOAD_SIGN_PFX_BASE64: ${{ secrets.RUSTLOAD_SIGN_PFX_BASE64 }}
-      RUSTLOAD_SIGN_PFX_PASSWORD: ${{ secrets.RUSTLOAD_SIGN_PFX_PASSWORD }}
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,29 +35,110 @@ jobs:
       - name: Tests
         run: cargo test --all-targets
 
-      - name: Prepare code signing certificate
-        if: ${{ env.RUSTLOAD_SIGN_PFX_BASE64 != '' && env.RUSTLOAD_SIGN_PFX_PASSWORD != '' }}
+      - name: Check SignPath configuration
+        id: signpath
         shell: powershell
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         run: |
-          $path = Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx'
-          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:RUSTLOAD_SIGN_PFX_BASE64))
-          "RUSTLOAD_SIGN_PFX=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) { $missing += 'SIGNPATH_API_TOKEN' }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) { $missing += 'SIGNPATH_ORGANIZATION_ID' }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) { $missing += 'SIGNPATH_PROJECT_SLUG' }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)) { $missing += 'SIGNPATH_SIGNING_POLICY_SLUG' }
+          if ($missing.Count -eq 0) {
+            'enabled=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host 'SignPath signing is configured.'
+          } else {
+            'enabled=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Host ("SignPath signing is not configured (missing: {0}). Publishing an unsigned release." -f ($missing -join ', '))
+          }
 
-      - name: Build installer
+      - name: Build release artifacts
         shell: powershell
         env:
           RUSTLOAD_UPDATE_REPO: ${{ github.repository }}
-        run: powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+        run: powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -NoSign
 
-      - name: Remove temporary signing certificate
-        if: ${{ always() && env.RUSTLOAD_SIGN_PFX_BASE64 != '' && env.RUSTLOAD_SIGN_PFX_PASSWORD != '' }}
+      - name: Upload unsigned application
+        if: steps.signpath.outputs.enabled == 'true'
+        id: upload-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-app-unsigned
+          path: dist/RustLoad.exe
+          if-no-files-found: error
+
+      - name: Sign application with SignPath
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APP_ARTIFACT_CONFIGURATION_SLUG || 'rustload-app' }}
+          github-artifact-id: ${{ steps.upload-app.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '1800'
+          output-artifact-directory: signed-app
+
+      - name: Assemble installer with signed application
+        if: steps.signpath.outputs.enabled == 'true'
         shell: powershell
-        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx') -Force -ErrorAction SilentlyContinue
+        run: |
+          $signed = Get-ChildItem -LiteralPath signed-app -Recurse -File -Filter '*.exe' | Select-Object -First 1
+          if ($null -eq $signed) { throw 'SignPath did not return a signed application' }
+          Copy-Item -LiteralPath $signed.FullName -Destination 'dist\RustLoad.exe' -Force
+          & 'target\release\rustload-setup.exe' pack 'target\release\rustload-setup.exe' 'dist\RustLoad.exe' 'dist\RustLoad-Setup.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to pack RustLoad-Setup.exe' }
+
+      - name: Upload unsigned installer
+        if: steps.signpath.outputs.enabled == 'true'
+        id: upload-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: signpath-setup-unsigned
+          path: dist/RustLoad-Setup.exe
+          if-no-files-found: error
+
+      - name: Sign installer with SignPath
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_SETUP_ARTIFACT_CONFIGURATION_SLUG || 'rustload-setup' }}
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '1800'
+          output-artifact-directory: signed-setup
+
+      - name: Finalize signed release artifacts
+        if: steps.signpath.outputs.enabled == 'true'
+        shell: powershell
+        run: |
+          $signedSetup = Get-ChildItem -LiteralPath signed-setup -Recurse -File -Filter '*.exe' | Select-Object -First 1
+          if ($null -eq $signedSetup) { throw 'SignPath did not return a signed installer' }
+          Copy-Item -LiteralPath $signedSetup.FullName -Destination 'dist\RustLoad-Setup.exe' -Force
+          foreach ($file in @('dist\RustLoad.exe', 'dist\RustLoad-Setup.exe')) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid') { throw "Signature check failed for ${file}: $($signature.Status)" }
+          }
+          $hash = (Get-FileHash -LiteralPath 'dist\RustLoad-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  RustLoad-Setup.exe" | Set-Content -LiteralPath 'dist\RustLoad-Setup.exe.sha256' -Encoding Ascii
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            **Code signing policy:** [CODE_SIGNING.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING.md) · [Privacy policy](https://github.com/${{ github.repository }}/blob/main/PRIVACY.md)
           files: |
             dist/RustLoad-Setup.exe
             dist/RustLoad-Setup.exe.sha256

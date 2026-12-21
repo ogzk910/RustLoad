@@ -31,7 +31,8 @@ First public release.
 - Download queue: Concurrent downloads setting and Queued status. Unfinished downloads start in the order they were added, active downloads are not preempted, and seeding or completed torrents do not take download slots.
 - Network settings: listening port (empty means 42413 or a free port), SOCKS5 proxy, and UPnP toggle. Changes apply after restart; if an explicit port is busy, RustLoad picks a free port and shows a notice.
 - Russian and English installer with edited wording, `magnet:` association with rollback on failure, and removal of `rustload.exe` firewall rules on uninstall.
-- Authenticode release signing support: `scripts\sign-file.ps1` and `scripts\build.ps1` sign `rustload.exe` before packing and `RustLoad-Setup.exe` after packing via a PFX or certificate thumbprint with timestamping; the release workflow supports PFX secrets and removes the temporary certificate after the build.
+- Release signing: free SignPath Foundation certificate for open source projects; the release workflow submits `RustLoad.exe` and `RustLoad-Setup.exe` to SignPath after manual approval, and publishes unsigned files when SignPath secrets are not configured. Local `scripts\sign-file.ps1` and `scripts\build.ps1` still support a PFX or certificate thumbprint with timestamping.
+- `CODE_SIGNING.md` code signing policy and `PRIVACY.md` privacy policy; Check for updates at startup option in both the installer and Settings so automatic update checks can be disabled.
 - Installer with desktop and Start menu shortcut options, optional launch after install, app registration in Windows Search and Open With, uninstall script, and rollback on failure.
 - Antivirus quarantine recovery with error 225 explanation and a check that `rustload.exe` still exists after installation.
 - GitHub Actions: formatting, Clippy, tests, installer build, and release publishing on tags. Documentation, MIT license, and community files.

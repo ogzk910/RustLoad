@@ -104,6 +104,7 @@ pub struct SettingsDraft {
     pub theme: ThemeMode,
     pub start_with_windows: bool,
     pub start_minimized: bool,
+    pub auto_check_updates: bool,
     pub download_limit: String,
     pub upload_limit: String,
     pub stop_ratio: String,
@@ -156,6 +157,7 @@ impl SettingsDraft {
             },
             start_with_windows: config.behavior.start_with_windows,
             start_minimized: config.behavior.start_minimized,
+            auto_check_updates: config.behavior.auto_check_updates,
             download_limit: format_limit_input(config.speed.download_limit_kbps),
             upload_limit: format_limit_input(config.speed.upload_limit_kbps),
             stop_ratio: config
@@ -4209,6 +4211,31 @@ fn draw_settings_modal(
 
                         ui.add_space(16.0);
                         settings_section_title(ui, width, pick(lang, "Обновления", "Updates"), pal);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        let title = pick(
+                            lang,
+                            "Проверять обновления при запуске",
+                            "Check for updates at startup",
+                        );
+                        let hint = pick(
+                            lang,
+                            "Обращается к GitHub при запуске. Ручная проверка остаётся доступной",
+                            "Contacts GitHub at startup. Manual checks stay available",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "auto_check_updates"));
+                        if settings_checkbox(
+                            ui,
+                            row,
+                            "auto_check_updates",
+                            title,
+                            hint,
+                            draft.auto_check_updates,
+                            pal,
+                        ) {
+                            draft.auto_check_updates = !draft.auto_check_updates;
+                        }
+                        divider(ui, row);
 
                         let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                         let (status, status_color) = update_status_text(update, lang, pal);

@@ -39,6 +39,7 @@ pub struct SetupState {
     pub desktop_shortcut: bool,
     pub start_menu_shortcut: bool,
     pub launch: bool,
+    pub auto_check_updates: bool,
     pub theme: ThemeMode,
     pub installed_theme: Option<ThemeMode>,
     pub association_notice: Option<String>,
@@ -173,8 +174,10 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
 
     match &state.stage {
         SetupStage::Choose => {
-            let checkboxes_h = 4.0 * 32.0 + 3.0 * 4.0;
-            let block_h = 38.0 + 8.0 + 22.0 + 28.0 + 16.0 + 10.0 + 44.0 + 20.0 + checkboxes_h;
+            let checkboxes_h = 5.0 * 32.0 + 4.0 * 4.0;
+            let note_h = 34.0;
+            let block_h =
+                38.0 + 8.0 + 22.0 + 28.0 + 16.0 + 10.0 + 44.0 + 20.0 + checkboxes_h + 10.0 + note_h;
             let top = header_bottom + ((button_y - header_bottom - block_h) / 2.0).max(16.0);
             let title_rect = Rect::from_min_max(pos2(left, top), pos2(right, top + 38.0));
             text_node(
@@ -251,7 +254,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
 
             let mut checkbox_top = field_top + 44.0 + 20.0;
             let checkbox_w = right - left;
-            let options: [(&mut bool, &str); 4] = [
+            let options: [(&mut bool, &str); 5] = [
                 (
                     &mut state.associate,
                     pick(
@@ -284,6 +287,14 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                         "Launch RustLoad after installation",
                     ),
                 ),
+                (
+                    &mut state.auto_check_updates,
+                    pick(
+                        lang,
+                        "Проверять обновления на GitHub при запуске",
+                        "Check for updates on GitHub at startup",
+                    ),
+                ),
             ];
             for (checked, label) in options {
                 let checkbox_rect =
@@ -291,6 +302,24 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 checkbox_row(ui, checkbox_rect, checked, label, &pal);
                 checkbox_top += 36.0;
             }
+
+            let note_rect = Rect::from_min_max(
+                pos2(left, checkbox_top + 10.0),
+                pos2(right, checkbox_top + 10.0 + note_h),
+            );
+            wrapped_node(
+                ui,
+                note_rect.min,
+                note_rect.width(),
+                pick(
+                    lang,
+                    "Без телеметрии. Проверка обновлений обращается к GitHub и отключается этой галочкой. Политика конфиденциальности: PRIVACY.md.",
+                    "No telemetry. Update checks contact GitHub and can be disabled above. Privacy policy: PRIVACY.md.",
+                ),
+                theme::font(FontWeight::Regular, 12.0),
+                pal.text_muted,
+                false,
+            );
 
             let close_w = button_width(ui, close_label, ButtonKind::Quiet);
             let close_rect = Rect::from_min_size(pos2(left, button_y), vec2(close_w, 44.0));
@@ -704,6 +733,7 @@ mod tests {
             desktop_shortcut: true,
             start_menu_shortcut: true,
             launch: true,
+            auto_check_updates: true,
             theme: ThemeMode::Dark,
             installed_theme: None,
             association_notice: None,
@@ -712,7 +742,7 @@ mod tests {
 
     fn harness(state: SetupState) -> Harness<'static, TestState> {
         Harness::<TestState>::builder()
-            .with_size(egui::vec2(720.0, 520.0))
+            .with_size(egui::vec2(720.0, 580.0))
             .with_context_setup(theme::install_fonts)
             .build_ui_state(
                 |ui, st: &mut TestState| {
@@ -747,6 +777,8 @@ mod tests {
         h.get_by_label("Создать ярлык на Рабочем столе");
         h.get_by_label("Добавить ярлык в меню «Пуск»");
         h.get_by_label("Открыть RustLoad сразу после установки");
+        h.get_by_label("Проверять обновления на GitHub при запуске");
+        h.get_by_label("Без телеметрии. Проверка обновлений обращается к GitHub и отключается этой галочкой. Политика конфиденциальности: PRIVACY.md.");
         h.get_by_label("Без прав администратора · Установка только для текущего пользователя");
 
         h.get_by_label("Изменить").click();
@@ -766,6 +798,7 @@ mod tests {
             ("Создать ярлык на Рабочем столе", 1),
             ("Добавить ярлык в меню «Пуск»", 2),
             ("Открыть RustLoad сразу после установки", 3),
+            ("Проверять обновления на GitHub при запуске", 4),
         ] {
             h.get_by_label(label).click();
             h.run();
@@ -775,6 +808,7 @@ mod tests {
                 s.desktop_shortcut,
                 s.start_menu_shortcut,
                 s.launch,
+                s.auto_check_updates,
             ];
             assert!(!flags[check], "{label}");
             for (i, flag) in flags.iter().enumerate() {
@@ -790,6 +824,7 @@ mod tests {
                 s.desktop_shortcut,
                 s.start_menu_shortcut,
                 s.launch,
+                s.auto_check_updates,
             ];
             assert!(flags[check], "{label}");
         }
@@ -947,6 +982,8 @@ mod tests {
         h.get_by_label("Create a desktop shortcut");
         h.get_by_label("Add a Start menu shortcut");
         h.get_by_label("Launch RustLoad after installation");
+        h.get_by_label("Check for updates on GitHub at startup");
+        h.get_by_label("No telemetry. Update checks contact GitHub and can be disabled above. Privacy policy: PRIVACY.md.");
         h.get_by_label("No administrator rights · Installs for the current user only");
         assert!(h.query_by_label("Установка").is_none());
         assert!(h.query_by_label("Установить").is_none());

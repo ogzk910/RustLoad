@@ -1,0 +1,51 @@
+# Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+RustLoad release artifacts are built on GitHub-hosted runners from the source code in this repository. Once the project is accepted into the SignPath Foundation open source program, every release is signed through SignPath after a manual approval. Until then, release artifacts are published unsigned.
+
+## Signed artifacts
+
+- `RustLoad.exe`: the portable application.
+- `RustLoad-Setup.exe`: the installer, which embeds the signed `RustLoad.exe`.
+- `RustLoad-Setup.exe.sha256`: the SHA-256 checksum of the signed installer.
+
+Signed files show `SignPath Foundation` as the publisher in the Windows Authenticode signature.
+
+## Team roles
+
+The project is maintained by a single maintainer:
+
+- Authors and maintainers: [@ogzk](https://github.com/ogzk)
+- Reviewers: [@ogzk](https://github.com/ogzk)
+- Approvers: [@ogzk](https://github.com/ogzk)
+
+Pull requests from outside contributors are reviewed before merge. Every SignPath signing request is approved manually by a maintainer. All team members use multi-factor authentication for GitHub and SignPath.
+
+## Build and signing process
+
+- Source: the public RustLoad repository on GitHub, tags `v*`.
+- CI: `.github/workflows/release.yml` runs on GitHub-hosted `windows-latest` runners. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets` before signing.
+- Build: `scripts/build.ps1 -NoSign` builds `rustload.exe` and `rustload-setup.exe` from the checked-in source and links them into unsigned artifacts.
+- Signing: `RustLoad.exe` is uploaded as a GitHub Actions artifact and signed by SignPath. The signed application is packed into `RustLoad-Setup.exe`, which is uploaded and signed by SignPath as a second request. The signed application, signed installer, and checksum are then attached to the GitHub Release.
+- SignPath artifact configurations enforce the PE metadata set by `build.rs`: product name `RustLoad` and the same product version on both executables.
+- If SignPath is not configured yet, the workflow publishes unsigned artifacts and does not call SignPath.
+
+SignPath names used in the workflow (repository variables in parentheses):
+
+- Signing policy: `release-signing` (`SIGNPATH_SIGNING_POLICY_SLUG`)
+- Application artifact configuration: `rustload-app` (`SIGNPATH_APP_ARTIFACT_CONFIGURATION_SLUG`, optional)
+- Installer artifact configuration: `rustload-setup` (`SIGNPATH_SETUP_ARTIFACT_CONFIGURATION_SLUG`, optional)
+- Project and organization identifiers: `SIGNPATH_PROJECT_SLUG`, `SIGNPATH_ORGANIZATION_ID`
+
+The API token is stored only in the `SIGNPATH_API_TOKEN` repository secret.
+
+## Privacy policy
+
+See [PRIVACY.md](PRIVACY.md).
+
+RustLoad has no accounts, telemetry, analytics, or advertising. The only automatic network request unrelated to torrent traffic is the update check to the GitHub API. It can be disabled during installation or later in Settings.
+
+## Reporting a problem
+
+If you believe a signed RustLoad build violates this policy, contact [support@signpath.io](mailto:support@signpath.io) and open an issue in this repository.

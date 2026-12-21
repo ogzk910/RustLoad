@@ -254,6 +254,7 @@ impl SetupApp {
         let associate = self.state.associate;
         let desktop_shortcut = self.state.desktop_shortcut;
         let start_menu_shortcut = self.state.start_menu_shortcut;
+        let auto_check_updates = self.state.auto_check_updates;
         let ctx_progress = ctx.clone();
         let ctx_done = ctx.clone();
         let progress_tx = tx.clone();
@@ -273,6 +274,16 @@ impl SetupApp {
                     let _ = progress_tx.send(InstallEvent::Progress { fraction, step });
                     ctx_progress.request_repaint();
                 });
+                if result.is_ok()
+                    && !auto_check_updates
+                    && let Ok(paths) = rustload::paths::Paths::system()
+                {
+                    let _ = rustload::store::set_auto_check_updates(
+                        &paths.data_dir,
+                        &paths.default_download_dir,
+                        false,
+                    );
+                }
                 let event = match result {
                     Ok(()) => InstallEvent::Done,
                     Err(err) => InstallEvent::Failed(first_line(
@@ -477,6 +488,7 @@ fn run_gui() -> Result<()> {
         desktop_shortcut: has_payload,
         start_menu_shortcut: has_payload,
         launch: has_payload,
+        auto_check_updates: has_payload,
         theme: theme_from_choice(system_theme()),
         installed_theme: None,
         association_notice: None,
@@ -490,7 +502,7 @@ fn run_gui() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size([720.0, 520.0])
+            .with_inner_size([720.0, 580.0])
             .with_resizable(false)
             .with_decorations(false)
             .with_icon(Arc::new(icon)),

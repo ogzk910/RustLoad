@@ -227,12 +227,18 @@ impl RustLoadApp {
         let _ = std::fs::create_dir_all(&updates_dir);
         update::cleanup_old_installers(&updates_dir);
         let (update_tx, update_rx) = channel();
-        spawn_update_check(update_tx.clone(), cc.egui_ctx.clone());
+        if config.behavior.auto_check_updates {
+            spawn_update_check(update_tx.clone(), cc.egui_ctx.clone());
+        }
 
         let mut ui = UiState::new(snapshot, theme);
         ui.lang = config.language;
         ui.language_chooser = first_run;
-        ui.update = UpdateView::Checking;
+        ui.update = if config.behavior.auto_check_updates {
+            UpdateView::Checking
+        } else {
+            UpdateView::Idle
+        };
         Self {
             handle,
             ipc_server,
@@ -613,6 +619,7 @@ impl RustLoadApp {
         self.config.behavior = BehaviorSettings {
             start_with_windows: draft.start_with_windows,
             start_minimized: draft.start_minimized,
+            auto_check_updates: draft.auto_check_updates,
         };
         if let Err(err) = save_config(&self.data_dir, &self.config) {
             tracing::warn!(error = %format!("{err:#}"), "failed to save config");
