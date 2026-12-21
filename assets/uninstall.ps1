@@ -85,7 +85,8 @@ if (Test-Path -LiteralPath $appPathsKey) {
     Remove-Item -LiteralPath $appPathsKey -Recurse -Force
 }
 
-if ($env:RUSTLOAD_TEST_SKIP_FIREWALL -ne '1') {
+$rustloadTestMode = @(Get-ChildItem Env:RUSTLOAD_TEST_* -ErrorAction SilentlyContinue).Count -gt 0
+if (-not $rustloadTestMode) {
     try {
         $cleanupScript = @'
 $ErrorActionPreference = 'SilentlyContinue'

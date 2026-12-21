@@ -114,6 +114,8 @@ pub struct TorrentRecord {
     pub paused: bool,
     pub had_error: bool,
     #[serde(default)]
+    pub auto_paused: bool,
+    #[serde(default)]
     pub download_root: Option<PathBuf>,
     #[serde(default)]
     pub only_files: Option<Vec<usize>>,
@@ -279,6 +281,7 @@ mod tests {
             torrent_file: format!("torrents/{info_hash}.torrent"),
             paused: false,
             had_error: false,
+            auto_paused: false,
             download_root: None,
             only_files: None,
         }
@@ -402,6 +405,30 @@ mod tests {
             fs::read(tmp.join("state.json.bak")).unwrap(),
             b"{ broken json"
         );
+    }
+
+    #[test]
+    fn auto_paused_flag_survives_state_roundtrip() {
+        let tmp = TempDir::new("store-auto-paused");
+        let mut flagged = record("auto", "Auto");
+        flagged.paused = true;
+        flagged.auto_paused = true;
+        save_state(
+            tmp.path(),
+            &PersistedState {
+                torrents: vec![flagged.clone()],
+            },
+        )
+        .unwrap();
+        assert!(load_state(tmp.path()).torrents[0].auto_paused);
+
+        write_file(
+            &tmp.join("state.json"),
+            br#"{"torrents":[{"info_hash":"legacy","name":"Legacy","output_folder":"C:/Downloads/Legacy","torrent_file":"torrents/legacy.torrent","paused":true,"had_error":false}]}"#,
+        );
+        let legacy = load_state(tmp.path());
+        assert!(!legacy.torrents[0].auto_paused);
+        assert!(legacy.torrents[0].paused);
     }
 
     #[test]

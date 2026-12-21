@@ -574,7 +574,9 @@ async fn run_engine(
     engine.initialize().await;
 
     loop {
-        let active = engine.snapshot.lock().unwrap().is_active() || engine.has_live_rows();
+        let active = engine.snapshot.lock().unwrap().is_active()
+            || engine.has_live_rows()
+            || engine.has_queued_rows();
         let next_tick = tokio::time::Instant::now()
             + tick_delay(engine.session.is_some(), active, engine.ui_hidden);
         tokio::select! {
@@ -590,7 +592,11 @@ async fn run_engine(
                 }
             }
             _ = tokio::time::sleep_until(next_tick) => {
-                if engine.session.is_some() && (engine.snapshot.lock().unwrap().is_active() || engine.has_live_rows()) {
+                if engine.session.is_some()
+                    && (engine.snapshot.lock().unwrap().is_active()
+                        || engine.has_live_rows()
+                        || engine.has_queued_rows())
+                {
                     engine.tick().await;
                 }
             }
@@ -932,7 +938,7 @@ impl Engine {
                             &session,
                             &Bytes::from(bytes),
                             &record.output_folder,
-                            record.paused,
+                            true,
                             record.only_files.as_deref(),
                         )
                         .await
@@ -980,7 +986,7 @@ impl Engine {
                         &session,
                         &Bytes::from(bytes),
                         &record.output_folder,
-                        false,
+                        true,
                         record.only_files.as_deref(),
                     )
                     .await
@@ -1011,17 +1017,22 @@ impl Engine {
             }
 
             let folder_exists = record.output_folder.is_dir();
-            let auto_paused = record.paused
-                && handle.as_ref().is_some_and(|h| {
-                    let stats = h.stats();
-                    stats.finished
-                        && should_pause_finished(
-                            self.speed.pause_on_complete,
-                            self.speed.stop_seed_ratio,
-                            stats.uploaded_bytes,
-                            stats.progress_bytes,
-                        )
-                });
+            let auto_paused = record.auto_paused
+                || (record.paused
+                    && handle.as_ref().is_some_and(|h| {
+                        let stats = h.stats();
+                        stats.finished
+                            && should_pause_finished(
+                                self.speed.pause_on_complete,
+                                self.speed.stop_seed_ratio,
+                                stats.uploaded_bytes,
+                                stats.progress_bytes,
+                            )
+                    }));
+            if auto_paused && !record.auto_paused {
+                record.auto_paused = true;
+                state_changed = true;
+            }
             rows.push(Row {
                 record,
                 handle,
@@ -1045,6 +1056,7 @@ impl Engine {
                 torrent_file: String::new(),
                 paused: matches!(handle.stats().state, TorrentStatsState::Paused),
                 had_error: false,
+                auto_paused: false,
                 download_root: None,
                 only_files: handle.only_files(),
             };
@@ -1248,6 +1260,10 @@ impl Engine {
         })
     }
 
+    fn has_queued_rows(&self) -> bool {
+        self.rows.iter().any(|row| row.queued)
+    }
+
     async fn tick(&mut self) {
         self.apply_auto_pauses().await;
         self.reconcile_queue().await;
@@ -1299,13 +1315,21 @@ impl Engine {
                     Ok(()) => self.rows[idx].queued = true,
                     Err(err) => warn!(error = %short_error(&err), "failed to queue torrent"),
                 },
-                QueueAction::Resume => match session.unpause(&handle).await {
-                    Ok(()) => self.rows[idx].queued = false,
-                    Err(err) => {
-                        warn!(error = %short_error(&err), "failed to start queued torrent");
+                QueueAction::Resume => {
+                    if matches!(handle.stats().state, TorrentStatsState::Initializing { .. }) {
+                        // librqbit ignores peer_rx when unpausing during the
+                        // initial check, so wait until it settles to Paused.
                         self.rows[idx].queued = true;
+                        continue;
                     }
-                },
+                    match session.unpause(&handle).await {
+                        Ok(()) => self.rows[idx].queued = false,
+                        Err(err) => {
+                            warn!(error = %short_error(&err), "failed to start queued torrent");
+                            self.rows[idx].queued = true;
+                        }
+                    }
+                }
                 QueueAction::None => {
                     self.rows[idx].queued = states[idx].is_candidate && !states[idx].active;
                 }
@@ -1345,6 +1369,7 @@ impl Engine {
             match session.pause(&handle).await {
                 Ok(()) => {
                     row.record.paused = true;
+                    row.record.auto_paused = true;
                     row.auto_paused = true;
                     changed = true;
                 }
@@ -1417,6 +1442,7 @@ impl Engine {
                 match session.unpause(&handle).await {
                     Ok(()) => {
                         self.rows[idx].record.paused = false;
+                        self.rows[idx].record.auto_paused = false;
                         self.rows[idx].auto_paused = false;
                         self.rows[idx].queued = false;
                         changed = true;
@@ -1427,6 +1453,7 @@ impl Engine {
                 }
             } else {
                 self.rows[idx].record.paused = false;
+                self.rows[idx].record.auto_paused = false;
                 self.rows[idx].auto_paused = false;
                 self.rows[idx].queued = false;
                 changed = true;
@@ -1864,7 +1891,7 @@ impl Engine {
                 }
             };
             let payload = Bytes::from(item.bytes);
-            match add_torrent_to_session(&session, &payload, &folder, false, only_files.as_deref())
+            match add_torrent_to_session(&session, &payload, &folder, true, only_files.as_deref())
                 .await
             {
                 Ok(handle) => {
@@ -1875,6 +1902,7 @@ impl Engine {
                         torrent_file: cached_rel,
                         paused: false,
                         had_error: false,
+                        auto_paused: false,
                         download_root: Some(root.clone()),
                         only_files,
                     };
@@ -1981,6 +2009,7 @@ impl Engine {
             match session.unpause(&handle).await {
                 Ok(()) => {
                     self.rows[idx].record.paused = false;
+                    self.rows[idx].record.auto_paused = false;
                     self.rows[idx].auto_paused = false;
                     self.rows[idx].queued = false;
                     self.save_rows();
@@ -1989,6 +2018,7 @@ impl Engine {
             }
         } else {
             self.rows[idx].record.paused = false;
+            self.rows[idx].record.auto_paused = false;
             self.rows[idx].auto_paused = false;
             self.reconcile_queue().await;
             self.save_rows();
@@ -2054,7 +2084,7 @@ impl Engine {
             &session,
             &Bytes::from(bytes),
             &record.output_folder,
-            false,
+            true,
             record.only_files.as_deref(),
         )
         .await
@@ -2065,6 +2095,7 @@ impl Engine {
                 row.restore_error = None;
                 row.record.had_error = false;
                 row.record.paused = false;
+                row.record.auto_paused = false;
                 row.auto_paused = false;
                 row.queued = false;
                 row.queue_order = retry_order;
@@ -3061,6 +3092,7 @@ mod tests {
                     torrent_file: cached,
                     paused: true,
                     had_error: false,
+                    auto_paused: false,
                     download_root: Some(downloads.clone()),
                     only_files: None,
                 },
@@ -3071,6 +3103,7 @@ mod tests {
                     torrent_file: "torrents/deadbeef.torrent".to_owned(),
                     paused: false,
                     had_error: false,
+                    auto_paused: false,
                     download_root: None,
                     only_files: None,
                 },
@@ -3566,6 +3599,7 @@ mod tests {
                     torrent_file: "torrents/deadbeef.torrent".to_owned(),
                     paused: false,
                     had_error: false,
+                    auto_paused: false,
                     download_root: Some(downloads.clone()),
                     only_files: None,
                 }],

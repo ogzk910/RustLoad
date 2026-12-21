@@ -38,7 +38,7 @@ jobs:
         run: cargo test --all-targets
 
       - name: Prepare code signing certificate
-        if: ${{ env.RUSTLOAD_SIGN_PFX_BASE64 != '' }}
+        if: ${{ env.RUSTLOAD_SIGN_PFX_BASE64 != '' && env.RUSTLOAD_SIGN_PFX_PASSWORD != '' }}
         shell: powershell
         run: |
           $path = Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx'
@@ -52,7 +52,7 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
       - name: Remove temporary signing certificate
-        if: ${{ always() && env.RUSTLOAD_SIGN_PFX_BASE64 != '' }}
+        if: ${{ always() && env.RUSTLOAD_SIGN_PFX_BASE64 != '' && env.RUSTLOAD_SIGN_PFX_PASSWORD != '' }}
         shell: powershell
         run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx') -Force -ErrorAction SilentlyContinue
 

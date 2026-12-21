@@ -54,10 +54,11 @@ if ($pfx) {
     if (-not (Test-Path -LiteralPath $pfx -PathType Leaf)) {
         throw "RUSTLOAD_SIGN_PFX file not found: $pfx"
     }
-    if ($null -eq $env:RUSTLOAD_SIGN_PFX_PASSWORD) {
-        throw 'RUSTLOAD_SIGN_PFX_PASSWORD must be set (use an empty value for a passwordless PFX).'
+    $pfxPassword = $env:RUSTLOAD_SIGN_PFX_PASSWORD
+    if ($null -eq $pfxPassword) {
+        $pfxPassword = ''
     }
-    $arguments += @('/f', $pfx, '/p', $env:RUSTLOAD_SIGN_PFX_PASSWORD)
+    $arguments += @('/f', $pfx, '/p', $pfxPassword)
 } else {
     $arguments += @('/sha1', $thumbprint)
 }

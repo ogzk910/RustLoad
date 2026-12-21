@@ -11,7 +11,7 @@ use winreg::enums::{HKEY_CURRENT_USER, RegType};
 use winreg::{RegKey, RegValue};
 
 use crate::i18n::{Language, pick};
-use crate::paths::validate_writable_dir;
+use crate::paths::validate_writable_dir_lang;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const UNINSTALL_SCRIPT: &str = include_str!("../assets/uninstall.ps1");
@@ -604,7 +604,7 @@ fn install_app_inner(
     let install_dir = &request.install_dir;
     let lang = request.language;
     validate_install_dir(install_dir, lang)?;
-    validate_writable_dir(install_dir).with_context(|| {
+    validate_writable_dir_lang(install_dir, lang).with_context(|| {
         choose(
             lang,
             format!("папка установки недоступна: {}", install_dir.display()),
@@ -942,7 +942,7 @@ pub fn update_installed_app(
         "не удалось определить папку обновления",
         "could not determine the update folder",
     ))?;
-    validate_writable_dir(install_dir).with_context(|| {
+    validate_writable_dir_lang(install_dir, lang).with_context(|| {
         choose(
             lang,
             format!("папка установки недоступна: {}", install_dir.display()),
@@ -1495,6 +1495,7 @@ mod tests {
             ])
             .arg(install_dir.join("uninstall.ps1"))
             .env("RUSTLOAD_TEST_SKIP_STOP_PROCESS", "1")
+            .env("RUSTLOAD_TEST_SKIP_FIREWALL", "1")
             .env("RUSTLOAD_TEST_CLASSES_ROOT", format!(r"HKCU:\{classes}"))
             .env(
                 "RUSTLOAD_TEST_UNINSTALL_KEY",
@@ -2107,6 +2108,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(russian.contains("укажите папку установки"), "{russian}");
+
+        let tmp = TempDir::new("install-err-lang");
+        let file_path = tmp.join("occupied");
+        write_file(&file_path, b"x");
+        let error = validate_writable_dir_lang(&file_path, Language::English)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("occupied by a file"), "{error}");
+        assert!(
+            !error
+                .chars()
+                .any(|ch| ('\u{0400}'..='\u{04ff}').contains(&ch)),
+            "{error}"
+        );
     }
 
     #[test]

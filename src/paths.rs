@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
+use crate::i18n::{Language, pick};
+
 static PROBE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,17 +85,35 @@ fn probe_file(dir: &Path) -> PathBuf {
 }
 
 pub fn validate_writable_dir(dir: &Path) -> Result<()> {
+    validate_writable_dir_lang(dir, Language::Russian)
+}
+
+pub fn validate_writable_dir_lang(dir: &Path, lang: Language) -> Result<()> {
     if dir.exists() && !dir.is_dir() {
-        bail!("путь занят файлом, а не папкой");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "путь занят файлом, а не папкой",
+                "the path is occupied by a file, not a folder"
+            )
+        );
     }
-    fs::create_dir_all(dir)
-        .with_context(|| format!("не удалось создать папку {}", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| match lang {
+        Language::Russian => format!("не удалось создать папку {}", dir.display()),
+        Language::English => format!("could not create folder {}", dir.display()),
+    })?;
     if !dir.is_dir() {
-        bail!("путь не является папкой");
+        bail!(
+            "{}",
+            pick(lang, "путь не является папкой", "the path is not a folder")
+        );
     }
     let probe = probe_file(dir);
-    fs::write(&probe, b"ok")
-        .with_context(|| format!("нет доступа на запись в {}", dir.display()))?;
+    fs::write(&probe, b"ok").with_context(|| match lang {
+        Language::Russian => format!("нет доступа на запись в {}", dir.display()),
+        Language::English => format!("no write access to {}", dir.display()),
+    })?;
     let _ = fs::remove_file(&probe);
     Ok(())
 }
