@@ -6,6 +6,7 @@ fn main() {
         // Full VERSIONINFO plus an asInvoker manifest: Defender's ML heuristic
         // flagged the unsigned, stripped binary as Trojan:Win32/Bearfoos.B!ml,
         // and anonymous PEs with no manifest score worst on that classifier.
+        let version = windows_version();
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "RustLoad");
@@ -15,12 +16,12 @@ fn main() {
         res.set("OriginalFilename", "RustLoad.exe");
         res.set("InternalName", "RustLoad");
         res.set("Comments", "https://github.com/ogzk/RustLoad");
-        res.set("FileVersion", "0.1.0.0");
-        res.set("ProductVersion", "0.1.0.0");
-        res.set_manifest(
+        res.set("FileVersion", &version);
+        res.set("ProductVersion", &version);
+        res.set_manifest(&format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="RustLoad" version="0.1.0.0"/>
+  <assemblyIdentity type="win32" name="RustLoad" version="{version}"/>
   <description>RustLoad</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -31,7 +32,7 @@ fn main() {
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -40,8 +41,22 @@ fn main() {
       <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
     </windowsSettings>
   </application>
-</assembly>"#,
-        );
+</assembly>"#
+        ));
         res.compile().expect("failed to compile Windows resources");
     }
+}
+
+#[cfg(windows)]
+fn windows_version() -> String {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|part| part.parse::<u16>().unwrap_or(0));
+    format!(
+        "{}.{}.{}.0",
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0)
+    )
 }

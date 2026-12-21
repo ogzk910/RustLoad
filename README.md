@@ -13,6 +13,8 @@
   <a href="https://www.donationalerts.com/r/ogzk"><img alt="Поддержать автора" src="https://img.shields.io/badge/%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C-%D0%B0%D0%B2%D1%82%D0%BE%D1%80%D0%B0-FF7A59"></a>
 </p>
 
+<p align="center"><a href="README.en.md">English</a> · Русский</p>
+
 ## Code signing policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). Сборки собираются в GitHub Actions и подписываются через SignPath после ручного подтверждения релиза. До одобрения заявки в SignPath Foundation релизы публикуются без подписи.
@@ -185,6 +187,7 @@ cargo test --release install::tests::real_install_and_uninstall_roundtrip -- --i
 - `tests/snapshots`: эталонные снимки интерфейса.
 - `docs/BRAND.md`: логотип, палитра, типографика и причины визуальных решений.
 - `CODE_SIGNING.md`, `PRIVACY.md`: политика подписи кода и политика конфиденциальности.
+- `README.md`, `README.en.md`: описание проекта на русском и английском языках.
 - `CHANGELOG.md`, `CHANGELOG.en.md`: список изменений для окна «Что нового».
 - `docs/prompts/astra-6.3-logo.md` и `docs/prompts/astra-6.3-icons.md`: промты для генерации новых концептов логотипа и набора SVG-иконок.
 

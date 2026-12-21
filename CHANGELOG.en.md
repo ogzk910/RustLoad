@@ -2,7 +2,7 @@
 
 The format follows Keep a Changelog. Versions follow SemVer.
 
-## [0.1.0] - 2026-12-20
+## [0.1.0] - 2026-12-21
 
 First public release.
 

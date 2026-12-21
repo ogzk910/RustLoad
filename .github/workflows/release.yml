@@ -26,6 +26,15 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check release tag
+        shell: powershell
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ("${{ github.ref_name }}" -ne "v$version") {
+            throw "Release tag ${{ github.ref_name }} does not match package version v$version"
+          }
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -34,6 +43,15 @@ jobs:
 
       - name: Tests
         run: cargo test --all-targets
+
+      - name: Check release tag
+        shell: powershell
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ("${{ github.ref_name }}" -ne "v$version") {
+            throw "Release tag ${{ github.ref_name }} does not match package version v$version"
+          }
 
       - name: Check SignPath configuration
         id: signpath
