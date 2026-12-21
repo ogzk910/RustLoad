@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +13,9 @@ use tracing_subscriber::EnvFilter;
 use rustload::app::RustLoadApp;
 use rustload::engine::{EngineCommand, EngineConfig, EngineHandle};
 use rustload::i18n::system_language;
-use rustload::ipc::{forward_with_retry, start_ipc_server};
+use rustload::ipc::{forward_items_with_retry, start_ipc_server};
 use rustload::paths::Paths;
+use rustload::source::{TorrentSource, parse_source};
 use rustload::store::{
     BehaviorSettings, Config, NetworkSettings, SpeedSettings, load_config, system_theme,
 };
@@ -36,11 +37,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn torrent_paths_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<PathBuf> {
+fn torrent_sources_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<TorrentSource> {
     args.into_iter()
         .filter(|arg| !arg.starts_with('-'))
-        .filter(|arg| arg.to_ascii_lowercase().ends_with(".torrent"))
-        .map(PathBuf::from)
+        .filter_map(|arg| parse_source(&arg))
+        .map(|source| match source {
+            TorrentSource::File(path) => TorrentSource::File(
+                std::path::absolute(&path).unwrap_or(path),
+            ),
+            TorrentSource::Magnet(uri) => TorrentSource::Magnet(uri),
+        })
         .collect()
 }
 
@@ -76,7 +82,7 @@ fn run() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "RustLoad {}\nОткрывает .torrent и сразу начинает загрузку.\nИспользование: rustload [файл.torrent ...]",
+            "RustLoad {}\nОткрывает .torrent и magnet-ссылки и сразу начинает загрузку.\nИспользование: rustload [файл.torrent | magnet:...] ...",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -86,10 +92,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let whats_new = whats_new_from_args(&raw_args);
-    let initial_paths: Vec<PathBuf> = torrent_paths_from_args(raw_args.iter().cloned())
-        .into_iter()
-        .map(|path| std::path::absolute(&path).unwrap_or(path))
-        .collect();
+    let initial_sources = torrent_sources_from_args(raw_args.iter().cloned());
 
     // ponytail: data dir is validated inside the engine so a broken folder
     // still opens the window with the full-screen error and "Повторить".
@@ -116,7 +119,11 @@ fn run() -> Result<()> {
     let instance = SingleInstance::new(SINGLE_INSTANCE_ID).ok();
     let is_primary = instance.as_ref().map(|i| i.is_single()).unwrap_or(true);
     if !is_primary {
-        match forward_with_retry(&paths.data_dir, &initial_paths) {
+        let items: Vec<String> = initial_sources
+            .iter()
+            .map(TorrentSource::as_input_string)
+            .collect();
+        match forward_items_with_retry(&paths.data_dir, &items) {
             Ok(true) => tracing::info!("forwarded launch to running instance"),
             Ok(false) => tracing::warn!("no running instance accepted forwarded launch"),
             Err(err) => tracing::warn!(error = %format!("{err:#}"), "IPC forward failed"),
@@ -220,8 +227,17 @@ fn run() -> Result<()> {
                     None
                 }
             };
-            if !initial_paths.is_empty() {
-                handle.send(EngineCommand::AddPaths(initial_paths));
+            let mut files = Vec::new();
+            for source in initial_sources {
+                match source {
+                    TorrentSource::File(path) => files.push(path),
+                    TorrentSource::Magnet(uri) => {
+                        handle.send(EngineCommand::AddMagnet(uri));
+                    }
+                }
+            }
+            if !files.is_empty() {
+                handle.send(EngineCommand::AddPaths(files));
             }
             let tray = Tray::start(
                 cc.egui_ctx.clone(),
@@ -262,23 +278,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collects_only_torrent_paths() {
+    fn collects_torrent_paths_and_magnets() {
+        use rustload::source::parse_source;
         let args = vec![
             "--flag".to_owned(),
             r"C:\Downloads\A.TORRENT".to_owned(),
             "readme.txt".to_owned(),
+            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_owned(),
             r"D:\b.torrent".to_owned(),
             "-x".to_owned(),
         ];
-        let paths = torrent_paths_from_args(args);
-        assert_eq!(
-            paths,
-            vec![
-                PathBuf::from(r"C:\Downloads\A.TORRENT"),
-                PathBuf::from(r"D:\b.torrent")
-            ]
-        );
-        assert!(torrent_paths_from_args(Vec::<String>::new()).is_empty());
+        let sources = torrent_sources_from_args(args);
+        assert_eq!(sources.len(), 3);
+        assert!(matches!(&sources[0], TorrentSource::File(p) if p.ends_with("A.TORRENT")));
+        assert!(matches!(&sources[1], TorrentSource::Magnet(uri) if uri.starts_with("magnet:")));
+        assert!(matches!(&sources[2], TorrentSource::File(p) if p.ends_with("b.torrent")));
+        assert!(parse_source("readme.txt").is_none());
+        assert!(torrent_sources_from_args(Vec::<String>::new()).is_empty());
     }
 
     #[test]

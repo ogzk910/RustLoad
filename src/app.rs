@@ -14,6 +14,7 @@ use crate::i18n::{Language, pick};
 use crate::ipc::IpcServer;
 use crate::model::Banner;
 use crate::paths::validate_writable_dir;
+use crate::source::{TorrentSource, parse_source};
 use crate::startup::apply_autostart;
 use crate::store::{
     BehaviorSettings, Config, NetworkSettings, SpeedSettings, ThemeChoice, WindowPlacement,
@@ -465,6 +466,24 @@ impl RustLoadApp {
         &self.config
     }
 
+    fn paste_magnet(&mut self, ctx: &egui::Context) {
+        let parsed = crate::clipboard::read_text().and_then(|text| parse_source(&text));
+        match parsed {
+            Some(TorrentSource::Magnet(uri)) => {
+                self.ui.local_banner = None;
+                self.handle.send(EngineCommand::AddMagnet(uri));
+            }
+            _ => {
+                self.ui.local_banner = Some(Banner::error(pick(
+                    self.ui.lang,
+                    "В буфере нет magnet-ссылки",
+                    "No magnet link in the clipboard",
+                )));
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn set_default_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
         match validate_writable_dir(&dir) {
             Ok(()) => {
@@ -657,6 +676,8 @@ impl RustLoadApp {
                     self.handle.send(EngineCommand::AddPaths(paths));
                 }
             }
+            UiAction::PasteMagnet => self.paste_magnet(ctx),
+            UiAction::CancelMagnet => self.handle.send(EngineCommand::CancelMagnet),
             UiAction::ChooseFolder => {
                 let start = if self.ui.snapshot.download_dir.is_dir() {
                     self.ui.snapshot.download_dir.clone()

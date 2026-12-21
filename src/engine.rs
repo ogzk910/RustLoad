@@ -12,8 +12,8 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ConnectionOptions, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState, torrent_from_bytes,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -26,6 +26,7 @@ use crate::model::{
     TorrentStatus, TorrentView, derive_status,
 };
 use crate::paths::{check_download_dir_ready, validate_writable_dir};
+use crate::source::{magnet_display_label, parse_magnet_info_hash};
 use crate::store::{
     NetworkSettings, PersistedState, SpeedSettings, TorrentRecord, cache_torrent, load_state,
     read_cached_torrent, remove_cached_torrent, save_state,
@@ -48,6 +49,8 @@ pub struct EngineConfig {
 #[derive(Debug)]
 pub enum EngineCommand {
     AddPaths(Vec<PathBuf>),
+    AddMagnet(String),
+    CancelMagnet,
     ConfirmAdd,
     CancelAdd,
     SetPendingFolder(PathBuf),
@@ -92,6 +95,7 @@ impl EngineHandle {
             load: LoadState::Restoring,
             torrents: Vec::new(),
             pending_add: None,
+            pending_magnet: None,
             banner: None,
             fatal: None,
             download_dir: cfg.download_dir.clone(),
@@ -455,6 +459,22 @@ struct PendingAdd {
     error: Option<String>,
 }
 
+struct PendingMagnet {
+    label: String,
+    info_hash: String,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+enum MagnetFailure {
+    Timeout,
+    Failed(String),
+}
+
+struct MagnetOutcome {
+    info_hash: String,
+    result: Result<PendingTorrent, MagnetFailure>,
+}
+
 impl PendingAdd {
     fn view(&self) -> PendingAddView {
         let mut total_bytes = 0u64;
@@ -496,6 +516,8 @@ struct Engine {
     session: Option<Arc<Session>>,
     rows: Vec<Row>,
     pending_add: Option<PendingAdd>,
+    pending_magnet: Option<PendingMagnet>,
+    magnet_tx: UnboundedSender<MagnetOutcome>,
     banner: Option<Banner>,
     fatal: Option<FatalError>,
     load: LoadState,
@@ -526,6 +548,7 @@ async fn run_engine(
     snapshot: Arc<Mutex<EngineSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
+    let (magnet_tx, mut magnet_rx) = unbounded_channel::<MagnetOutcome>();
     let mut engine = Engine {
         data_dir: cfg.data_dir,
         download_dir: cfg.download_dir,
@@ -536,6 +559,8 @@ async fn run_engine(
         session: None,
         rows: Vec::new(),
         pending_add: None,
+        pending_magnet: None,
+        magnet_tx,
         banner: None,
         fatal: None,
         load: LoadState::Restoring,
@@ -557,6 +582,11 @@ async fn run_engine(
                 let Some(command) = command else { break };
                 if !engine.handle_command(command).await {
                     break;
+                }
+            }
+            outcome = magnet_rx.recv() => {
+                if let Some(outcome) = outcome {
+                    engine.finish_magnet(outcome);
                 }
             }
             _ = tokio::time::sleep_until(next_tick) => {
@@ -1055,6 +1085,14 @@ impl Engine {
                 self.prepare_paths(paths).await;
                 self.publish_snapshot();
             }
+            EngineCommand::AddMagnet(uri) => {
+                self.prepare_magnet(uri).await;
+                self.publish_snapshot();
+            }
+            EngineCommand::CancelMagnet => {
+                self.cancel_magnet();
+                self.publish_snapshot();
+            }
             EngineCommand::ConfirmAdd => {
                 self.confirm_add().await;
                 self.publish_snapshot();
@@ -1158,6 +1196,7 @@ impl Engine {
 
     async fn shutdown(&mut self) {
         self.pending_add = None;
+        self.cancel_magnet();
         self.save_rows();
         if let Some(session) = self.session.take() {
             session.stop().await;
@@ -1522,6 +1561,200 @@ impl Engine {
         self.publish_snapshot();
         if self.ensure_session().await.is_err() {
             self.pending_add = None;
+        }
+    }
+
+    async fn prepare_magnet(&mut self, uri: String) {
+        if self.fatal.is_some() || self.load != LoadState::Ready {
+            self.banner = Some(Banner::error(pick(
+                self.language,
+                "Загрузчик ещё не готов. Повторите попытку",
+                "The engine is not ready yet. Try again",
+            )));
+            return;
+        }
+        let Some(info_hash) = parse_magnet_info_hash(&uri) else {
+            self.banner = Some(Banner::error(pick(
+                self.language,
+                "Не удалось разобрать magnet-ссылку",
+                "Could not parse the magnet link",
+            )));
+            return;
+        };
+        let duplicate = self.row_index(&info_hash).is_some()
+            || self
+                .pending_add
+                .as_ref()
+                .is_some_and(|pending| pending.items.iter().any(|item| item.info_hash == info_hash))
+            || self
+                .pending_magnet
+                .as_ref()
+                .is_some_and(|pending| pending.info_hash == info_hash);
+        if duplicate {
+            self.banner = Some(Banner::highlight(
+                pick(
+                    self.language,
+                    "Этот торрент уже в списке",
+                    "This torrent is already in the list",
+                ),
+                info_hash,
+            ));
+            return;
+        }
+        if self.pending_magnet.is_some() {
+            self.banner = Some(Banner::error(pick(
+                self.language,
+                "Сначала дождитесь данных другой magnet-ссылки или отмените её",
+                "Wait for the other magnet link or cancel it first",
+            )));
+            return;
+        }
+        let label = magnet_display_label(&uri);
+        self.pending_magnet = Some(PendingMagnet {
+            label: label.clone(),
+            info_hash: info_hash.clone(),
+            task: None,
+        });
+        self.publish_snapshot();
+        let session = match self.ensure_session().await {
+            Ok(session) => session,
+            Err(()) => {
+                self.pending_magnet = None;
+                return;
+            }
+        };
+        let task = self.spawn_magnet_lookup(session, uri, info_hash, label);
+        if let Some(pending) = self.pending_magnet.as_mut() {
+            pending.task = Some(task);
+        }
+    }
+
+    fn spawn_magnet_lookup(
+        &self,
+        session: Arc<Session>,
+        uri: String,
+        info_hash: String,
+        label: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let tx = self.magnet_tx.clone();
+        tokio::spawn(async move {
+            let request = async {
+                let response = session
+                    .add_torrent(
+                        AddTorrent::from_url(uri.as_str()),
+                        Some(AddTorrentOptions {
+                            paused: true,
+                            list_only: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                match response {
+                    AddTorrentResponse::ListOnly(list) => {
+                        let name = list
+                            .info
+                            .name()
+                            .map(|name| name.into_owned())
+                            .filter(|name| !name.trim().is_empty())
+                            .unwrap_or_else(|| label.clone());
+                        let files = list
+                            .info
+                            .iter_file_details()
+                            .enumerate()
+                            .filter(|(_, file)| !file.attrs().padding)
+                            .map(|(index, file)| PendingFile {
+                                index,
+                                name: file.filename.to_string(),
+                                length: file.len,
+                                selected: true,
+                            })
+                            .collect();
+                        Ok(PendingTorrent {
+                            label,
+                            name,
+                            info_hash: list.info_hash.as_string(),
+                            bytes: list.torrent_bytes.to_vec(),
+                            files,
+                        })
+                    }
+                    _ => anyhow::bail!("magnet metadata response is not list-only"),
+                }
+            };
+            let result = match tokio::time::timeout(Duration::from_secs(90), request).await {
+                Ok(Ok(item)) => Ok(item),
+                Ok(Err(err)) => Err(MagnetFailure::Failed(short_error(&err))),
+                Err(_) => Err(MagnetFailure::Timeout),
+            };
+            let _ = tx.send(MagnetOutcome { info_hash, result });
+        })
+    }
+
+    fn finish_magnet(&mut self, outcome: MagnetOutcome) {
+        let matches_pending = self.pending_magnet.as_ref().is_some_and(|pending| {
+            pending.info_hash == outcome.info_hash && pending.task.is_some()
+        });
+        if !matches_pending {
+            return;
+        }
+        self.pending_magnet = None;
+        match outcome.result {
+            Ok(item) => {
+                let duplicate = self.row_index(&item.info_hash).is_some()
+                    || self.pending_add.as_ref().is_some_and(|pending| {
+                        pending
+                            .items
+                            .iter()
+                            .any(|existing| existing.info_hash == item.info_hash)
+                    });
+                if duplicate {
+                    self.banner = Some(Banner::highlight(
+                        pick(
+                            self.language,
+                            "Этот торрент уже в списке",
+                            "This torrent is already in the list",
+                        ),
+                        item.info_hash.clone(),
+                    ));
+                } else {
+                    match &mut self.pending_add {
+                        Some(pending) => {
+                            pending.items.push(item);
+                            pending.error = None;
+                        }
+                        None => {
+                            self.pending_add = Some(PendingAdd {
+                                items: vec![item],
+                                folder: self.download_dir.clone(),
+                                error: None,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(MagnetFailure::Timeout) => {
+                self.banner = Some(Banner::error(pick(
+                    self.language,
+                    "Не дождались данных magnet-ссылки. Попробуйте позже",
+                    "Timed out waiting for magnet metadata. Try again later",
+                )));
+            }
+            Err(MagnetFailure::Failed(err)) => {
+                warn!(error = %err, "magnet metadata lookup failed");
+                self.banner = Some(Banner::error(pick(
+                    self.language,
+                    "Не удалось получить данные magnet-ссылки. Проверьте ссылку и попробуйте ещё раз",
+                    "Could not fetch magnet metadata. Check the link and try again",
+                )));
+            }
+        }
+        self.publish_snapshot();
+    }
+
+    fn cancel_magnet(&mut self) {
+        if let Some(pending) = self.pending_magnet.take()
+            && let Some(task) = pending.task
+        {
+            task.abort();
         }
     }
 
@@ -1904,6 +2137,7 @@ impl Engine {
     fn publish_snapshot(&mut self) {
         let mut state_changed = false;
         let mut views = Vec::with_capacity(self.rows.len());
+        let pending_magnet = self.pending_magnet.as_ref().map(|pending| pending.label.clone());
         for row in &mut self.rows {
             let handle_opt = row.handle.clone();
             let (
@@ -2053,6 +2287,7 @@ impl Engine {
             load: self.load,
             torrents: views,
             pending_add: self.pending_add.as_ref().map(PendingAdd::view),
+            pending_magnet,
             banner: self.banner.clone(),
             fatal: self.fatal.clone(),
             download_dir: self.download_dir.clone(),
@@ -3130,6 +3365,88 @@ mod tests {
         rt.block_on(seed_a.stop());
         rt.block_on(seed_b.stop());
         drop(tracker);
+    }
+
+    #[test]
+    fn magnet_link_resolves_metadata_and_downloads() {
+        let tmp = TempDir::new("engine-magnet");
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let tracker = Tracker::start(peers.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let payload = vec![0x5au8; 64 * 1024];
+        let (_bytes, hash, seed) = rt.block_on(spawn_test_seeder(
+            &tmp.join("seed"),
+            "Magnet Test",
+            "data.bin",
+            &payload,
+            tracker.addr,
+            &peers,
+        ));
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{hash}&dn=Magnet%20Test&tr=http://{}/announce",
+            tracker.addr
+        );
+        let data = tmp.join("leech-data");
+        let downloads = tmp.join("leech-downloads");
+        let handle = EngineHandle::spawn(engine_config(&data, &downloads), Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+        });
+        handle.send(EngineCommand::AddMagnet(magnet));
+        let prompt = wait_until(&handle, Duration::from_secs(30), |s| {
+            s.pending_magnet.is_none()
+                && s.pending_add
+                    .as_ref()
+                    .is_some_and(|pending| pending.names == vec!["Magnet Test"])
+        });
+        let pending = prompt.pending_add.unwrap();
+        assert!(
+            pending
+                .files
+                .iter()
+                .any(|file| file.name == "data.bin" && file.selected)
+        );
+        handle.send(EngineCommand::ConfirmAdd);
+        let finished = wait_until(&handle, Duration::from_secs(60), |s| {
+            s.torrents
+                .iter()
+                .any(|t| t.info_hash == hash && is_finished(&t.status))
+        });
+        assert_eq!(finished.torrents.len(), 1);
+        assert_eq!(
+            std::fs::read(downloads.join("Magnet Test").join("data.bin")).unwrap(),
+            payload
+        );
+        handle.shutdown();
+        rt.block_on(seed.stop());
+        drop(tracker);
+    }
+
+    #[test]
+    fn cancel_magnet_clears_pending_lookup() {
+        let tmp = TempDir::new("engine-magnet-cancel");
+        let data = tmp.join("data");
+        let downloads = tmp.join("downloads");
+        let handle = EngineHandle::spawn(engine_config(&data, &downloads), Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+        });
+        handle.send(EngineCommand::AddMagnet(
+            "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&dn=No%20Peers"
+                .to_owned(),
+        ));
+        wait_until(&handle, Duration::from_secs(10), |s| {
+            s.pending_magnet.as_deref() == Some("No Peers")
+        });
+        handle.send(EngineCommand::CancelMagnet);
+        wait_until(&handle, Duration::from_secs(10), |s| {
+            s.pending_magnet.is_none()
+        });
+        handle.shutdown();
     }
 
     #[test]

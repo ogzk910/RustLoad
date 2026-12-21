@@ -45,6 +45,19 @@ if (Test-Path -LiteralPath $torrentKey) {
     }
 }
 
+$magnetKey = "$classesRoot\magnet"
+if (Test-Path -LiteralPath $magnetKey) {
+    $magnetCmd = (Get-ItemProperty -LiteralPath "$magnetKey\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+    if ($magnetCmd -and ($magnetCmd -match '(?i)rustload\.exe')) {
+        $magnetNative = $magnetKey -replace '^HKCU:\\', 'HKCU\'
+        & reg.exe delete $magnetNative /f 2>$null | Out-Null
+        $mk = Get-Item -LiteralPath $magnetKey -ErrorAction SilentlyContinue
+        if ($mk) {
+            Remove-Item -LiteralPath $magnetKey -Recurse -Force
+        }
+    }
+}
+
 if (Test-Path -LiteralPath $uninstallKey) {
     Remove-Item -LiteralPath $uninstallKey -Recurse -Force
 }

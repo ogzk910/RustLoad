@@ -40,6 +40,8 @@ const SAMPLE_INTERVAL_BACKGROUND: Duration = Duration::from_millis(1000);
 pub enum UiAction {
     OpenFileDialog,
     OpenTorrentPaths(Vec<PathBuf>),
+    PasteMagnet,
+    CancelMagnet,
     ChooseFolder,
     Pause(String),
     Resume(String),
@@ -977,6 +979,7 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     chrome::handle_resize_edges(&ctx, area, true);
 
     let pending = state.snapshot.pending_add.clone();
+    let pending_magnet = state.snapshot.pending_magnet.clone();
     if pending.is_some() {
         state.settings = None;
     }
@@ -995,6 +998,7 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
     });
     let blocking = state.language_chooser
         || pending.is_some()
+        || pending_magnet.is_some()
         || state.settings.is_some()
         || state.whats_new.is_some()
         || modal_row.is_some();
@@ -1010,6 +1014,8 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
 
     if state.language_chooser {
         draw_language_chooser(&ctx, &pal, area, &mut actions);
+    } else if let Some(label) = pending_magnet {
+        draw_pending_magnet_modal(&ctx, state.lang, &pal, area, &label, &mut actions);
     } else if let Some(pending) = pending {
         draw_add_modal(&ctx, state.lang, &pal, area, &pending, &mut actions);
     } else if let Some(settings) = state.settings.as_mut() {
@@ -1035,6 +1041,9 @@ pub fn draw_app(ui: &mut Ui, state: &mut UiState) -> Vec<UiAction> {
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
                 actions.push(UiAction::OpenFileDialog);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::V)) {
+                actions.push(UiAction::PasteMagnet);
             }
         }
         if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -1084,7 +1093,13 @@ fn draw_shell(
             pos2(right - open_w, header_center_y - 22.0),
             vec2(open_w, 44.0),
         );
-        let mut right_cursor = open_rect.left() - 10.0;
+        let paste_label = pick(lang, "Вставить magnet", "Paste magnet");
+        let paste_w = button_width(ui, paste_label, ButtonKind::Secondary);
+        let paste_rect = Rect::from_min_size(
+            pos2(open_rect.left() - 10.0 - paste_w, header_center_y - 22.0),
+            vec2(paste_w, 44.0),
+        );
+        let mut right_cursor = paste_rect.left() - 10.0;
 
         let update_spec: Option<(String, bool, String)> = match &state.update {
             UpdateView::Available { version, .. } => Some((
@@ -1167,6 +1182,9 @@ fn draw_shell(
             pal,
         ) {
             actions.push(UiAction::OpenSettings);
+        }
+        if text_button(ui, paste_rect, paste_label, ButtonKind::Secondary, pal) {
+            actions.push(UiAction::PasteMagnet);
         }
         if text_button(ui, open_rect, open_label, ButtonKind::Primary, pal) {
             actions.push(UiAction::OpenFileDialog);
@@ -1430,11 +1448,20 @@ fn draw_empty(
         None,
     );
     let open_label = pick(lang, "Выбрать файл", "Choose file");
-    let btn_w = button_width(ui, open_label, ButtonKind::Primary);
+    let paste_label = pick(lang, "Вставить magnet", "Paste magnet");
+    let open_w = button_width(ui, open_label, ButtonKind::Primary);
+    let paste_w = button_width(ui, paste_label, ButtonKind::Secondary);
+    let gap = 10.0;
     let btn_top = sub_top + 22.0 + 24.0;
-    let btn_rect = Rect::from_min_size(pos2(cx - btn_w / 2.0, btn_top), vec2(btn_w, 44.0));
-    if text_button(ui, btn_rect, open_label, ButtonKind::Primary, pal) {
+    let start_x = cx - (open_w + gap + paste_w) / 2.0;
+    let open_rect = Rect::from_min_size(pos2(start_x, btn_top), vec2(open_w, 44.0));
+    let paste_rect =
+        Rect::from_min_size(pos2(start_x + open_w + gap, btn_top), vec2(paste_w, 44.0));
+    if text_button(ui, open_rect, open_label, ButtonKind::Primary, pal) {
         actions.push(UiAction::OpenFileDialog);
+    }
+    if text_button(ui, paste_rect, paste_label, ButtonKind::Secondary, pal) {
+        actions.push(UiAction::PasteMagnet);
     }
 
     let dragging = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
@@ -3072,6 +3099,105 @@ fn language_option(
     activated
 }
 
+fn draw_pending_magnet_modal(
+    ctx: &egui::Context,
+    lang: Language,
+    pal: &Palette,
+    area: Rect,
+    label: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    let card_size = vec2(520.0, 232.0);
+    let card_pos = pos2(
+        (area.center().x - card_size.x / 2.0).round(),
+        (area.center().y - card_size.y / 2.0).round(),
+    );
+    let card_rect = Rect::from_min_size(card_pos, card_size);
+    let title = pick(
+        lang,
+        "Получаем данные magnet-ссылки",
+        "Fetching magnet metadata",
+    );
+    let hint = pick(
+        lang,
+        "Ищем пиров, чтобы получить название и список файлов. Обычно это занимает несколько секунд.",
+        "Looking for peers to fetch the title and file list. This usually takes a few seconds.",
+    );
+    let cancel_label = pick(lang, "Отмена", "Cancel");
+    let mut cancelled = false;
+
+    Area::new(Id::unique("rustload-magnet-modal"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .show(ctx, |ui| {
+            let (screen_rect, _backdrop) = ui.allocate_exact_size(area.size(), Sense::hover());
+            ui.painter()
+                .rect_filled(screen_rect, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect(
+                card_rect,
+                CornerRadius::same(18),
+                pal.surface,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Inside,
+            );
+            let inner = card_rect.shrink2(vec2(28.0, 28.0));
+            let title_rect =
+                Rect::from_min_max(inner.left_top(), pos2(inner.right(), inner.top() + 28.0));
+            text_node(
+                ui,
+                title_rect,
+                title,
+                theme::font(FontWeight::SemiBold, 20.0),
+                pal.text,
+                Align2::LEFT_CENTER,
+                Some(title_rect.width()),
+                None,
+            );
+            let label_rect = Rect::from_min_max(
+                pos2(inner.left(), inner.top() + 36.0),
+                pos2(inner.right(), inner.top() + 56.0),
+            );
+            text_node(
+                ui,
+                label_rect,
+                label,
+                theme::font(FontWeight::Mono, 13.0),
+                pal.text_muted,
+                Align2::LEFT_CENTER,
+                Some(label_rect.width()),
+                Some(label),
+            );
+            wrapped_node(
+                ui,
+                pos2(inner.left(), inner.top() + 68.0),
+                inner.width(),
+                hint,
+                theme::font(FontWeight::Regular, 14.0),
+                pal.text_secondary,
+                false,
+            );
+            let btn_w = button_width(ui, cancel_label, ButtonKind::Secondary);
+            let btn_rect = Rect::from_min_size(
+                pos2(inner.right() - btn_w, inner.bottom() - 44.0),
+                vec2(btn_w, 44.0),
+            );
+            let id = text_button_id(ui, cancel_label, btn_rect);
+            if !ui.ctx().memory(|mem| mem.has_focus(id)) {
+                ui.ctx().memory_mut(|mem| mem.request_focus(id));
+            }
+            if text_button(ui, btn_rect, cancel_label, ButtonKind::Secondary, pal) {
+                cancelled = true;
+            }
+        });
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        cancelled = true;
+    }
+    if cancelled {
+        actions.push(UiAction::CancelMagnet);
+    }
+}
+
 fn draw_language_chooser(
     ctx: &egui::Context,
     pal: &Palette,
@@ -4380,6 +4506,10 @@ mod tests {
             .push(std::sync::Arc::new(TestDroppedFile(path.clone())));
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::OpenTorrentPaths(vec![path])));
+
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::V);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::PasteMagnet));
     }
 
     #[test]
@@ -4390,6 +4520,9 @@ mod tests {
         );
         h.run();
         h.get_by_label("Открыть .torrent");
+        h.get_by_label("Вставить magnet").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::PasteMagnet));
         h.get_by_label("Настройки");
         h.get_by_label("Сохранять в: Downloads\\RustLoad");
         h.query_all_by_label("Убрать загрузку").next().unwrap();
@@ -4406,6 +4539,7 @@ mod tests {
             load: LoadState::Ready,
             torrents,
             pending_add: None,
+            pending_magnet: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::from(r"C:\Users\Maxim\Downloads\RustLoad"),
@@ -4614,6 +4748,31 @@ mod tests {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::O);
         h.run();
         assert!(take_actions(&mut h).contains(&UiAction::OpenFileDialog));
+
+        assert_eq!(h.query_all_by_label("Вставить magnet").count(), 2);
+        h.query_all_by_label("Вставить magnet")
+            .last()
+            .unwrap()
+            .click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::PasteMagnet));
+    }
+
+    #[test]
+    fn pending_magnet_modal_cancels_by_button_and_escape() {
+        let mut snapshot = base_snapshot(Vec::new());
+        snapshot.pending_magnet = Some("Debian ISO".to_owned());
+        let mut h = harness(UiState::new(snapshot, ThemeMode::Dark), (1000.0, 680.0));
+        h.run();
+        h.get_by_label("Получаем данные magnet-ссылки");
+        h.get_by_label("Debian ISO");
+        h.get_by_label("Отмена").click();
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CancelMagnet));
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(take_actions(&mut h).contains(&UiAction::CancelMagnet));
     }
 
     #[test]

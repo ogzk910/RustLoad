@@ -1120,6 +1120,7 @@ mod tests {
             load: LoadState::Ready,
             torrents: vec![view(TorrentStatus::Downloading, 2 * 1024 * 1024)],
             pending_add: None,
+            pending_magnet: None,
             banner: None,
             fatal: None,
             download_dir: PathBuf::new(),

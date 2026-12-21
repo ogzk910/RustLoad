@@ -522,9 +522,11 @@ fn install_app_inner(
     let reg = hkcu();
     let torrent_path = format!("{}\\.torrent", layout.classes_root);
     let progid_path = format!("{}\\RustLoad.Torrent", layout.classes_root);
+    let magnet_path = format!("{}\\magnet", layout.classes_root);
     let application_key = format!("{}\\Applications\\rustload.exe", layout.classes_root);
     let torrent_backup = backup_key(&reg, &torrent_path);
     let progid_backup = backup_key(&reg, &progid_path);
+    let magnet_backup = backup_key(&reg, &magnet_path);
     let uninstall_backup = backup_key(&reg, &layout.uninstall_key);
     let app_paths_backup = backup_key(&reg, &layout.app_paths_key);
     let application_backup = backup_key(&reg, &application_key);
@@ -571,6 +573,18 @@ fn install_app_inner(
             set_default(
                 &reg,
                 &format!("{progid_path}\\shell\\open\\command"),
+                &format!("\"{exe_str}\" \"%1\""),
+            )?;
+            set_default(&reg, &magnet_path, "URL:BitTorrent Magnet Link")?;
+            set_string(&reg, &magnet_path, "URL Protocol", "")?;
+            set_default(
+                &reg,
+                &format!("{magnet_path}\\DefaultIcon"),
+                &format!("\"{exe_str}\",0"),
+            )?;
+            set_default(
+                &reg,
+                &format!("{magnet_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
             )?;
             notify_shell_association_changed();
@@ -661,6 +675,7 @@ fn install_app_inner(
         if association_attempted {
             restore_key(&reg, &torrent_path, &torrent_backup);
             restore_key(&reg, &progid_path, &progid_backup);
+            restore_key(&reg, &magnet_path, &magnet_backup);
             notify_shell_association_changed();
         }
         if uninstall_attempted {
@@ -903,6 +918,24 @@ mod tests {
         let command: String = command.get_value("").unwrap();
         assert!(command.contains("rustload.exe"), "{command}");
         assert!(command.contains("\"%1\""), "{command}");
+        let magnet = hkcu
+            .open_subkey(format!("{}\\Classes\\magnet", reg.prefix))
+            .unwrap();
+        assert_eq!(
+            magnet.get_value::<String, _>("").unwrap(),
+            "URL:BitTorrent Magnet Link"
+        );
+        assert_eq!(magnet.get_value::<String, _>("URL Protocol").unwrap(), "");
+        let magnet_command: String = hkcu
+            .open_subkey(format!(
+                "{}\\Classes\\magnet\\shell\\open\\command",
+                reg.prefix
+            ))
+            .unwrap()
+            .get_value("")
+            .unwrap();
+        assert!(magnet_command.contains("rustload.exe"), "{magnet_command}");
+        assert!(magnet_command.contains("\"%1\""), "{magnet_command}");
         let uninstall = hkcu
             .open_subkey(format!("{}\\Uninstall", reg.prefix))
             .unwrap();
@@ -1361,6 +1394,12 @@ mod tests {
 
         let classes = format!("{}\\Classes", reg.prefix);
         seed_foreign_torrent_entries(&reg.prefix, "Old.Torrent");
+        let (old_magnet, _) = hkcu
+            .create_subkey(format!("{classes}\\magnet\\shell\\open\\command"))
+            .unwrap();
+        old_magnet
+            .set_value("", &"\"C:\\old\\oldclient.exe\" \"%1\"")
+            .unwrap();
         let (old_progid, _) = hkcu
             .create_subkey(format!("{classes}\\RustLoad.Torrent"))
             .unwrap();
@@ -1421,6 +1460,12 @@ mod tests {
             progid.get_value::<String, _>("DefaultIcon").unwrap(),
             "old-icon"
         );
+        let magnet_command: String = hkcu
+            .open_subkey(format!("{classes}\\magnet\\shell\\open\\command"))
+            .unwrap()
+            .get_value("")
+            .unwrap();
+        assert_eq!(magnet_command, "\"C:\\old\\oldclient.exe\" \"%1\"");
         let uninstall = hkcu
             .open_subkey(format!("{}\\Uninstall", reg.prefix))
             .unwrap();

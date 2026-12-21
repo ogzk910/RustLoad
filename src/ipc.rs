@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::engine::{EngineCommand, EngineCommandSender};
+use crate::source::{TorrentSource, parse_source};
 
 const MAX_PATHS: usize = 64;
 const MAX_PATH_LEN: usize = 32767;
@@ -143,7 +144,8 @@ fn handle_client(mut stream: TcpStream, token: &[u8; TOKEN_LEN], sender: &Engine
         Ok(count) if count as usize <= MAX_PATHS => count as usize,
         _ => return,
     };
-    let mut paths = Vec::with_capacity(count);
+    let mut paths = Vec::new();
+    let mut magnets = Vec::new();
     for _ in 0..count {
         let len = match read_u32(&mut stream) {
             Ok(len) if len as usize <= MAX_PATH_LEN => len as usize,
@@ -154,12 +156,19 @@ fn handle_client(mut stream: TcpStream, token: &[u8; TOKEN_LEN], sender: &Engine
             return;
         }
         match String::from_utf8(bytes) {
-            Ok(path) => paths.push(PathBuf::from(path)),
+            Ok(text) => match parse_source(&text) {
+                Some(TorrentSource::File(path)) => paths.push(path),
+                Some(TorrentSource::Magnet(uri)) => magnets.push(uri),
+                None => {}
+            },
             Err(_) => return,
         }
     }
     if !paths.is_empty() {
         let _ = sender.send(EngineCommand::AddPaths(paths));
+    }
+    for uri in magnets {
+        let _ = sender.send(EngineCommand::AddMagnet(uri));
     }
     let _ = sender.send(EngineCommand::Wake);
     let _ = stream.write_all(&[ACK]);
@@ -223,8 +232,11 @@ pub fn start_ipc_server(data_dir: &Path, sender: EngineCommandSender) -> Result<
     })
 }
 
-pub fn forward_to_running(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
-    if paths.len() > MAX_PATHS {
+pub fn forward_items_to_running(data_dir: &Path, items: &[String]) -> Result<bool> {
+    if items.len() > MAX_PATHS {
+        return Ok(false);
+    }
+    if items.iter().any(|text| text.len() > MAX_PATH_LEN) {
         return Ok(false);
     }
     let Some(endpoint) = read_endpoint(data_dir) else {
@@ -234,19 +246,10 @@ pub fn forward_to_running(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
         return Ok(false);
     };
 
-    let mut encoded: Vec<String> = Vec::with_capacity(paths.len());
-    for path in paths {
-        let text = path.to_string_lossy().into_owned();
-        if text.len() > MAX_PATH_LEN {
-            return Ok(false);
-        }
-        encoded.push(text);
-    }
-
     let exchange = (|| -> io::Result<()> {
         client_handshake(&mut stream, &endpoint.token)?;
-        stream.write_all(&(encoded.len() as u32).to_le_bytes())?;
-        for text in &encoded {
+        stream.write_all(&(items.len() as u32).to_le_bytes())?;
+        for text in items {
             stream.write_all(&(text.len() as u32).to_le_bytes())?;
             stream.write_all(text.as_bytes())?;
         }
@@ -262,14 +265,30 @@ pub fn forward_to_running(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
     Ok(exchange.is_ok())
 }
 
-pub fn forward_with_retry(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
+pub fn forward_items_with_retry(data_dir: &Path, items: &[String]) -> Result<bool> {
     for _ in 0..15 {
-        if forward_to_running(data_dir, paths)? {
+        if forward_items_to_running(data_dir, items)? {
             return Ok(true);
         }
         thread::sleep(Duration::from_millis(100));
     }
     Ok(false)
+}
+
+pub fn forward_to_running(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
+    let items: Vec<String> = paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    forward_items_to_running(data_dir, &items)
+}
+
+pub fn forward_with_retry(data_dir: &Path, paths: &[PathBuf]) -> Result<bool> {
+    let items: Vec<String> = paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    forward_items_with_retry(data_dir, &items)
 }
 
 #[cfg(test)]
@@ -389,6 +408,34 @@ mod tests {
             other => panic!("expected AddPaths, got {other:?}"),
         }
         starter.join().unwrap();
+    }
+
+    #[test]
+    fn server_forwards_magnet_links() {
+        let tmp = TempDir::new("ipc-magnet");
+        let (tx, mut rx) = unbounded_channel::<EngineCommand>();
+        let server = start_ipc_server(tmp.path(), tx).unwrap();
+        let magnet =
+            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_owned();
+        let items = vec![
+            r"C:\Downloads\a.torrent".to_owned(),
+            magnet.clone(),
+            "not a source".to_owned(),
+        ];
+        assert!(forward_items_to_running(tmp.path(), &items).unwrap());
+        match rx.try_recv().unwrap() {
+            EngineCommand::AddPaths(received) => {
+                assert_eq!(received, vec![PathBuf::from(r"C:\Downloads\a.torrent")]);
+            }
+            other => panic!("expected AddPaths, got {other:?}"),
+        }
+        match rx.try_recv().unwrap() {
+            EngineCommand::AddMagnet(received) => assert_eq!(received, magnet),
+            other => panic!("expected AddMagnet, got {other:?}"),
+        }
+        assert!(matches!(rx.try_recv().unwrap(), EngineCommand::Wake));
+        assert!(rx.try_recv().is_err());
+        server.shutdown();
     }
 
     #[test]
