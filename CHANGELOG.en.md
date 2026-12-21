@@ -2,6 +2,21 @@
 
 The format follows Keep a Changelog. Versions follow SemVer.
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- macOS (universal Apple Silicon and Intel) and Linux x64 builds: `RustLoad-macos-universal.zip` and `RustLoad-linux-x64.tar.gz`.
+- Start at login on macOS (LaunchAgent) and Linux (`~/.config/autostart`), opening folders and links with system tools, and clipboard reading through `pbpaste`, `wl-paste`, `xclip`, or `xsel`.
+- In macOS and Linux builds, update settings open the GitHub releases page.
+
+### Changed
+
+- Release file names now include OS and architecture: `RustLoad-Setup-windows-x64.exe`, `RustLoad-windows-x64.exe`, `RustLoad-linux-x64.tar.gz`, `RustLoad-macos-universal.zip`, and a `.sha256` file next to each archive.
+- CI and the release workflow build and test on Windows, Linux, and macOS.
+- Data locations: `~/Library/Application Support/RustLoad` on macOS, `$XDG_DATA_HOME/RustLoad` or `~/.local/share/RustLoad` on Linux.
+- The autostart setting is labeled Start at login on every platform.
+
 ## [0.1.0] - 2026-12-21
 
 First public release.

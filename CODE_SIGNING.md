@@ -6,11 +6,13 @@ RustLoad release artifacts are built on GitHub-hosted runners from the source co
 
 ## Signed artifacts
 
-- `RustLoad.exe`: the portable application.
-- `RustLoad-Setup.exe`: the installer, which embeds the signed `RustLoad.exe`.
-- `RustLoad-Setup.exe.sha256`: the SHA-256 checksum of the signed installer.
+- `RustLoad-windows-x64.exe`: the portable Windows application.
+- `RustLoad-Setup-windows-x64.exe`: the Windows installer, which embeds the signed `RustLoad-windows-x64.exe`.
+- `RustLoad-Setup-windows-x64.exe.sha256`: the SHA-256 checksum of the signed Windows installer.
+- `RustLoad-linux-x64.tar.gz` and `RustLoad-linux-x64.tar.gz.sha256`: the Linux x64 archive and its checksum.
+- `RustLoad-macos-universal.zip` and `RustLoad-macos-universal.zip.sha256`: the macOS universal app bundle and its checksum. The macOS bundle has an ad-hoc signature only and is not notarized.
 
-Signed files show `SignPath Foundation` as the publisher in the Windows Authenticode signature.
+Signed Windows files show `SignPath Foundation` as the publisher in the Windows Authenticode signature.
 
 ## Team roles
 
@@ -27,7 +29,7 @@ Pull requests from outside contributors are reviewed before merge. Every SignPat
 - Source: the public RustLoad repository on GitHub, tags `v*`.
 - CI: `.github/workflows/release.yml` runs on GitHub-hosted `windows-latest` runners. It runs `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets` before signing.
 - Build: `scripts/build.ps1 -NoSign` builds `rustload.exe` and `rustload-setup.exe` from the checked-in source and links them into unsigned artifacts.
-- Signing: `RustLoad.exe` is uploaded as a GitHub Actions artifact and signed by SignPath. The signed application is packed into `RustLoad-Setup.exe`, which is uploaded and signed by SignPath as a second request. The signed application, signed installer, and checksum are then attached to the GitHub Release.
+- Signing: `RustLoad-windows-x64.exe` is uploaded as a GitHub Actions artifact and signed by SignPath. The signed application is packed into `RustLoad-Setup-windows-x64.exe`, which is uploaded and signed by SignPath as a second request. The signed application, signed installer, and checksum are then attached to the GitHub Release together with the Linux and macOS archives and their checksums.
 - SignPath artifact configurations enforce the PE metadata set by `build.rs`: product name `RustLoad` and the same product version on both executables.
 - If SignPath is not configured yet, the workflow publishes unsigned artifacts and does not call SignPath.
 
