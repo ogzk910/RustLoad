@@ -7,6 +7,7 @@ pub enum TorrentStatus {
     Connecting,
     SearchingPeers,
     Downloading,
+    Seeding,
     Paused,
     Completed,
     Error(String),
@@ -28,6 +29,8 @@ pub struct TorrentView {
     pub total_bytes: u64,
     pub progress_bytes: u64,
     pub speed_bps: u64,
+    pub upload_speed_bps: u64,
+    pub uploaded_bytes: u64,
     pub peers: usize,
     pub eta_secs: Option<u64>,
     pub status: TorrentStatus,
@@ -43,6 +46,10 @@ impl TorrentView {
             (self.progress_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
         }
     }
+
+    pub fn ratio(&self) -> f64 {
+        self.uploaded_bytes as f64 / self.progress_bytes.max(1) as f64
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,13 +61,18 @@ pub struct RawStats {
     pub progress_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
+    pub upload_speed_bps: u64,
     pub peers: usize,
     pub eta_secs: Option<u64>,
 }
 
 pub fn derive_status(raw: &RawStats) -> TorrentStatus {
     if raw.finished {
-        TorrentStatus::Completed
+        if raw.live && !raw.paused {
+            TorrentStatus::Seeding
+        } else {
+            TorrentStatus::Completed
+        }
     } else if let Some(error) = &raw.error {
         TorrentStatus::Error(error.clone())
     } else if raw.paused {
@@ -197,6 +209,7 @@ mod tests {
             progress_bytes: 50,
             total_bytes: 100,
             speed_bps: 1024,
+            upload_speed_bps: 0,
             peers: 3,
             eta_secs: Some(5),
         }
@@ -209,6 +222,8 @@ mod tests {
             total_bytes: 100,
             progress_bytes: 50,
             speed_bps,
+            upload_speed_bps: 0,
+            uploaded_bytes: 0,
             peers: 2,
             eta_secs: None,
             status,
@@ -239,6 +254,30 @@ mod tests {
 
         r.finished = true;
         assert_eq!(derive_status(&r), TorrentStatus::Completed);
+    }
+
+    #[test]
+    fn finished_live_torrent_is_seeding_and_ratio_uses_progress() {
+        let mut r = raw();
+        r.finished = true;
+        r.live = true;
+        r.paused = false;
+        r.speed_bps = 0;
+        r.upload_speed_bps = 2048;
+        assert_eq!(derive_status(&r), TorrentStatus::Seeding);
+
+        r.live = false;
+        assert_eq!(derive_status(&r), TorrentStatus::Completed);
+        r.live = true;
+        r.paused = true;
+        assert_eq!(derive_status(&r), TorrentStatus::Completed);
+
+        let mut v = view("a", TorrentStatus::Seeding, 0);
+        v.progress_bytes = 100;
+        v.uploaded_bytes = 150;
+        v.upload_speed_bps = 2048;
+        assert!((v.ratio() - 1.5).abs() < f64::EPSILON);
+        assert!(!TorrentStatus::Seeding.is_active());
     }
 
     #[test]

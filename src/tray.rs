@@ -25,6 +25,13 @@ pub fn tooltip_for_snapshot(snapshot: &EngineSnapshot) -> String {
     }
 }
 
+fn is_finished_status(status: &crate::model::TorrentStatus) -> bool {
+    matches!(
+        status,
+        crate::model::TorrentStatus::Completed | crate::model::TorrentStatus::Seeding
+    )
+}
+
 fn completion_balloon(lang: Language, names: &[String]) -> (String, String) {
     if names.len() == 1 {
         let name = &names[0];
@@ -157,7 +164,7 @@ mod imp {
                 {
                     let mut map = self.completed.lock().unwrap();
                     for view in &snapshot.torrents {
-                        let done = view.status == TorrentStatus::Completed;
+                        let done = is_finished_status(&view.status);
                         match map.get(&view.info_hash).copied() {
                             Some(false) if done => newly.push(view.name.clone()),
                             None if done => newly.push(view.name.clone()),
@@ -970,7 +977,7 @@ mod imp {
                 .map(|view| {
                     (
                         view.info_hash.clone(),
-                        view.status == TorrentStatus::Completed,
+                        is_finished_status(&view.status),
                     )
                 })
                 .collect();
@@ -1097,6 +1104,8 @@ mod tests {
             total_bytes: 100,
             progress_bytes: 10,
             speed_bps: speed,
+            upload_speed_bps: 0,
+            uploaded_bytes: 0,
             peers: 1,
             eta_secs: None,
             status,
@@ -1134,6 +1143,14 @@ mod tests {
             tooltip_for_snapshot(&idle),
             "RustLoad · нет активных загрузок"
         );
+    }
+
+    #[test]
+    fn completion_detection_includes_seeding() {
+        assert!(is_finished_status(&TorrentStatus::Completed));
+        assert!(is_finished_status(&TorrentStatus::Seeding));
+        assert!(!is_finished_status(&TorrentStatus::Downloading));
+        assert!(!is_finished_status(&TorrentStatus::Paused));
     }
 
     #[test]

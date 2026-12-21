@@ -1871,6 +1871,24 @@ fn row_meta(view: &TorrentView, pal: &Palette, lang: Language) -> (String, Color
             }
             (meta, pal.text_muted)
         }
+        TorrentStatus::Seeding => {
+            let ratio_raw = format_ratio_input(view.ratio());
+            let ratio = match lang {
+                Language::Russian => ratio_raw.replace('.', ","),
+                Language::English => ratio_raw,
+            };
+            let uploaded = format_bytes_lang(view.uploaded_bytes, lang);
+            match lang {
+                Language::Russian => (
+                    format!("Раздаётся · рейтинг {ratio} · отдано {uploaded}"),
+                    pal.text_secondary,
+                ),
+                Language::English => (
+                    format!("Seeding · ratio {ratio} · uploaded {uploaded}"),
+                    pal.text_secondary,
+                ),
+            }
+        }
         TorrentStatus::Paused => (
             of_total(view.progress_bytes, view.total_bytes, lang),
             pal.text_muted,
@@ -1888,6 +1906,7 @@ fn row_status_visual(view: &TorrentView, pal: &Palette) -> (Icon, Color32, Color
             alpha(pal.text_secondary, 20),
         ),
         TorrentStatus::Connecting => (Icon::Download, pal.text_muted, alpha(pal.text_muted, 18)),
+        TorrentStatus::Seeding => (Icon::Upload, pal.success, alpha(pal.success, 28)),
         TorrentStatus::Paused => (
             Icon::Pause,
             pal.text_secondary,
@@ -1974,8 +1993,12 @@ fn draw_row(
     );
 
     match &view.status {
-        TorrentStatus::Downloading => {
-            let (number, unit) = format_speed_parts_lang(view.speed_bps, lang);
+        TorrentStatus::Downloading | TorrentStatus::Seeding => {
+            let (speed_bps, speed_color) = match view.status {
+                TorrentStatus::Seeding => (view.upload_speed_bps, pal.success),
+                _ => (view.speed_bps, pal.accent),
+            };
+            let (number, unit) = format_speed_parts_lang(speed_bps, lang);
             let unit_font = theme::font(FontWeight::Mono, 13.0);
             let unit_w = ui
                 .painter()
@@ -2001,7 +2024,7 @@ fn draw_row(
                 number_rect,
                 &number,
                 theme::font(FontWeight::MonoMedium, 30.0),
-                pal.accent,
+                speed_color,
                 Align2::RIGHT_CENTER,
                 None,
                 None,
@@ -2085,7 +2108,10 @@ fn draw_row(
     let label_remove = pick(lang, "Убрать загрузку", "Remove download");
     let mut buttons: Vec<(Icon, &'static str, RowAction)> = Vec::new();
     match &view.status {
-        TorrentStatus::Downloading | TorrentStatus::SearchingPeers | TorrentStatus::Connecting => {
+        TorrentStatus::Downloading
+        | TorrentStatus::Seeding
+        | TorrentStatus::SearchingPeers
+        | TorrentStatus::Connecting => {
             buttons.push((Icon::Pause, label_pause, RowAction::Pause(hash.clone())));
             if view.folder_exists {
                 buttons.push((
@@ -2193,7 +2219,7 @@ fn draw_row(
         TorrentStatus::Downloading | TorrentStatus::SearchingPeers => {
             (pal.accent_fill, Some(pal.accent_fill), view.fraction())
         }
-        TorrentStatus::Completed => (pal.success, None, 1.0),
+        TorrentStatus::Completed | TorrentStatus::Seeding => (pal.success, None, 1.0),
         TorrentStatus::Paused => (pal.text_muted, Some(pal.text_muted), view.fraction()),
         TorrentStatus::Connecting | TorrentStatus::Error(_) => (pal.rail_track, None, 0.0),
     };
@@ -4380,6 +4406,8 @@ mod tests {
             total_bytes: total,
             progress_bytes: progress,
             speed_bps: speed,
+            upload_speed_bps: 0,
+            uploaded_bytes: 0,
             peers,
             eta_secs: eta,
             status,
@@ -4401,6 +4429,23 @@ mod tests {
             38,
             Some(16),
         )
+    }
+
+    fn seeding_row() -> TorrentView {
+        let total = 690 * 1024 * 1024u64;
+        let mut row = view(
+            "seed",
+            "debian-13.1.0-amd64-netinst.iso",
+            TorrentStatus::Seeding,
+            total,
+            total,
+            0,
+            12,
+            None,
+        );
+        row.upload_speed_bps = (2.4 * 1024.0 * 1024.0) as u64;
+        row.uploaded_bytes = (total as f64 * 1.25) as u64;
+        row
     }
 
     fn sample_speed_history() -> VecDeque<u64> {
@@ -4452,6 +4497,7 @@ mod tests {
         let gb = 1024 * 1024 * 1024u64;
         vec![
             downloading_row(),
+            seeding_row(),
             view(
                 "b",
                 "ubuntu-24.04.3-live-server-amd64.iso",
@@ -4534,11 +4580,17 @@ mod tests {
     fn rows_show_all_states_and_actions() {
         let mut h = harness(
             UiState::new(base_snapshot(sample_rows()), ThemeMode::Dark),
-            (1000.0, 1080.0),
+            (1000.0, 1360.0),
         );
         h.run();
         assert_eq!(h.query_all_by_label("24,8").count(), 2);
-        assert_eq!(h.query_all_by_label("МБ/с").count(), 2);
+        assert_eq!(h.query_all_by_label("МБ/с").count(), 3);
+        assert_eq!(h.query_all_by_label("2,4").count(), 1);
+        let seed_meta = format!(
+            "Раздаётся · рейтинг 1,25 · отдано {}",
+            format_bytes_lang(seeding_row().uploaded_bytes, Language::Russian)
+        );
+        h.get_by_label(&seed_meta);
         h.get_by_label("42%");
         h.get_by_label("Ищем пиров");
         assert!(h.query_all_by_label("Пауза").count() >= 2);
@@ -4550,7 +4602,7 @@ mod tests {
         h.get_by_label("Ошибка");
         h.get_by_label("Диск переполнен");
         h.get_by_label("Подключаемся");
-        h.get_by_label("6 загрузок");
+        h.get_by_label("7 загрузок");
         h.get_by_label("всего 24,8 МБ/с");
 
         h.query_all_by_label("Пауза").next().unwrap().click();

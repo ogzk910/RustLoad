@@ -4,6 +4,7 @@ use egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
 pub enum Icon {
     Folder,
     Download,
+    Upload,
     Pause,
     Play,
     Close,
@@ -20,9 +21,10 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 15] = [
+    pub const ALL: [Icon; 16] = [
         Icon::Folder,
         Icon::Download,
+        Icon::Upload,
         Icon::Pause,
         Icon::Play,
         Icon::Close,
@@ -161,6 +163,22 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             tray.extend(arc_points(pos2(18.0, 18.0), 2.0, 90.0, -90.0, 8));
             tray.push(pos2(20.0, 16.0));
             paint_path(painter, &m, &tray, width, color);
+        }
+        Icon::Upload => {
+            let mut tray = vec![pos2(21.0, 15.0), pos2(21.0, 19.0)];
+            tray.extend(arc_points(pos2(19.0, 19.0), 2.0, 0.0, 90.0, 8));
+            tray.push(pos2(5.0, 21.0));
+            tray.extend(arc_points(pos2(5.0, 19.0), 2.0, 90.0, 90.0, 8));
+            tray.push(pos2(3.0, 15.0));
+            paint_path(painter, &m, &tray, width, color);
+            paint_path(
+                painter,
+                &m,
+                &[pos2(17.0, 8.0), pos2(12.0, 3.0), pos2(7.0, 8.0)],
+                width,
+                color,
+            );
+            paint_line(painter, &m, (12.0, 3.0), (12.0, 15.0), width, color);
         }
         Icon::Pause => {
             paint_line(painter, &m, (8.0, 5.0), (8.0, 19.0), width, color);

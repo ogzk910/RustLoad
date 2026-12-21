@@ -1735,8 +1735,16 @@ impl Engine {
         let mut views = Vec::with_capacity(self.rows.len());
         for row in &mut self.rows {
             let handle_opt = row.handle.clone();
-            let (status, speed_bps, peers, eta_secs, progress_bytes, total_bytes) = match handle_opt
-            {
+            let (
+                status,
+                speed_bps,
+                upload_speed_bps,
+                uploaded_bytes,
+                peers,
+                eta_secs,
+                progress_bytes,
+                total_bytes,
+            ) = match handle_opt {
                 Some(handle) => {
                     let stats = handle.stats();
                     let total = if stats.total_bytes > 0 {
@@ -1745,10 +1753,11 @@ impl Engine {
                     } else {
                         row.saved_total_bytes
                     };
-                    let (mut speed, mut peers) = (0u64, 0usize);
+                    let (mut speed, mut upload_speed, mut peers) = (0u64, 0u64, 0usize);
                     let mut eta = None;
                     if let Some(live) = &stats.live {
                         speed = live.download_speed.as_bytes();
+                        upload_speed = live.upload_speed.as_bytes();
                         peers = live.snapshot.peer_stats.live as usize;
                         let remaining = total.saturating_sub(stats.progress_bytes);
                         if !stats.finished && speed > 0 && remaining > 0 {
@@ -1782,6 +1791,7 @@ impl Engine {
                                 progress_bytes: stats.progress_bytes,
                                 total_bytes: total,
                                 speed_bps: speed,
+                                upload_speed_bps: upload_speed,
                                 peers,
                                 eta_secs: eta,
                             };
@@ -1792,7 +1802,9 @@ impl Engine {
                         row.record.had_error = true;
                         state_changed = true;
                     }
-                    if status == TorrentStatus::Completed && row.record.had_error {
+                    if matches!(status, TorrentStatus::Completed | TorrentStatus::Seeding)
+                        && row.record.had_error
+                    {
                         row.record.had_error = false;
                         state_changed = true;
                     }
@@ -1800,7 +1812,19 @@ impl Engine {
                         speed = 0;
                         eta = None;
                     }
-                    (status, speed, peers, eta, stats.progress_bytes, total)
+                    if !matches!(status, TorrentStatus::Seeding) {
+                        upload_speed = 0;
+                    }
+                    (
+                        status,
+                        speed,
+                        upload_speed,
+                        stats.uploaded_bytes,
+                        peers,
+                        eta,
+                        stats.progress_bytes,
+                        total,
+                    )
                 }
                 None => {
                     let message = row.restore_error.clone().unwrap_or_else(|| {
@@ -1817,6 +1841,8 @@ impl Engine {
                     }
                     (
                         TorrentStatus::Error(message),
+                        0,
+                        0,
                         0,
                         0,
                         None,
@@ -1837,6 +1863,8 @@ impl Engine {
                 total_bytes,
                 progress_bytes,
                 speed_bps,
+                upload_speed_bps,
+                uploaded_bytes,
                 peers,
                 eta_secs,
                 status,
@@ -1887,6 +1915,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    fn is_finished(status: &TorrentStatus) -> bool {
+        matches!(status, TorrentStatus::Completed | TorrentStatus::Seeding)
+    }
 
     fn wait_until<F>(handle: &EngineHandle, timeout: Duration, pred: F) -> EngineSnapshot
     where
@@ -2101,12 +2133,13 @@ mod tests {
         let snap = wait_until(&handle, Duration::from_secs(30), |s| {
             s.torrents
                 .iter()
-                .any(|t| t.status == TorrentStatus::Completed)
+                .any(|t| is_finished(&t.status))
         });
         assert_eq!(snap.torrents.len(), 1);
         let row = &snap.torrents[0];
         assert_eq!(row.info_hash, info_hash);
         assert_eq!(row.name, "Тестовая раздача");
+        assert_eq!(row.status, TorrentStatus::Seeding);
         let personal = leech_downloads.join("Тестовая раздача");
         assert_eq!(row.output_folder, personal);
         assert_eq!(
@@ -2129,7 +2162,7 @@ mod tests {
         wait_until(&handle, Duration::from_secs(30), |s| {
             s.torrents
                 .iter()
-                .any(|t| t.status == TorrentStatus::Completed)
+                .any(|t| is_finished(&t.status))
         });
 
         handle.shutdown();
@@ -2142,7 +2175,7 @@ mod tests {
             s.load == LoadState::Ready
                 && s.torrents
                     .iter()
-                    .any(|t| t.status == TorrentStatus::Completed)
+                    .any(|t| is_finished(&t.status))
         });
         assert_eq!(restored.torrents.len(), 1);
         assert!(personal.join("payload.bin").is_file());
@@ -2158,7 +2191,7 @@ mod tests {
         let again = wait_until(&handle, Duration::from_secs(30), |s| {
             s.torrents
                 .iter()
-                .any(|t| t.status == TorrentStatus::Completed)
+                .any(|t| is_finished(&t.status))
         });
         let second_folder = leech_downloads.join("Тестовая раздача (2)");
         assert_eq!(again.torrents[0].output_folder, second_folder);
@@ -2557,7 +2590,7 @@ mod tests {
         let done = wait_until(&handle, Duration::from_secs(30), |s| {
             s.torrents
                 .iter()
-                .any(|t| t.info_hash == info_hash && t.status == TorrentStatus::Completed)
+                .any(|t| t.info_hash == info_hash && is_finished(&t.status))
         });
         let personal = leech_downloads.join("Два файла");
         assert_eq!(done.torrents[0].output_folder, personal);
@@ -2574,7 +2607,7 @@ mod tests {
             s.load == LoadState::Ready
                 && s.torrents
                     .iter()
-                    .any(|t| t.status == TorrentStatus::Completed)
+                    .any(|t| is_finished(&t.status))
         });
         assert_eq!(restored.torrents.len(), 1);
         assert_eq!(std::fs::read(personal.join("keep.bin")).unwrap(), keep);
