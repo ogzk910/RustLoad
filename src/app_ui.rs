@@ -5289,6 +5289,7 @@ mod tests {
         h.get_by_label("Waiting for a free slot");
     }
 
+    #[cfg(windows)]
     fn pending_single() -> PendingAddView {
         let mib = 1024 * 1024;
         let name = "debian-13.1.0-amd64-netinst.iso".to_owned();
