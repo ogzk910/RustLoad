@@ -17,8 +17,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and publish Windows installer
+  windows:
+    name: Windows x64
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -35,15 +35,6 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Tests
-        run: cargo test --all-targets
-
       - name: Check release tag
         shell: powershell
         env:
@@ -54,6 +45,15 @@ jobs:
           if ($env:RELEASE_TAG -ne "v$version") {
             throw "Release tag $env:RELEASE_TAG does not match package version v$version"
           }
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --features windows-installer -- -D warnings
+
+      - name: Tests
+        run: cargo test --all-targets --features windows-installer
 
       - name: Check SignPath configuration
         id: signpath
@@ -89,7 +89,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: signpath-app-unsigned
-          path: dist/RustLoad.exe
+          path: dist/RustLoad-windows-x64.exe
           if-no-files-found: error
 
       - name: Sign application with SignPath
@@ -112,9 +112,9 @@ jobs:
         run: |
           $signed = Get-ChildItem -LiteralPath signed-app -Recurse -File -Filter '*.exe' | Select-Object -First 1
           if ($null -eq $signed) { throw 'SignPath did not return a signed application' }
-          Copy-Item -LiteralPath $signed.FullName -Destination 'dist\RustLoad.exe' -Force
-          & 'target\release\rustload-setup.exe' pack 'target\release\rustload-setup.exe' 'dist\RustLoad.exe' 'dist\RustLoad-Setup.exe'
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to pack RustLoad-Setup.exe' }
+          Copy-Item -LiteralPath $signed.FullName -Destination 'dist\RustLoad-windows-x64.exe' -Force
+          & 'target\release\rustload-setup.exe' pack 'target\release\rustload-setup.exe' 'dist\RustLoad-windows-x64.exe' 'dist\RustLoad-Setup-windows-x64.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to pack RustLoad-Setup-windows-x64.exe' }
 
       - name: Upload unsigned installer
         if: steps.signpath.outputs.enabled == 'true'
@@ -122,7 +122,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: signpath-setup-unsigned
-          path: dist/RustLoad-Setup.exe
+          path: dist/RustLoad-Setup-windows-x64.exe
           if-no-files-found: error
 
       - name: Sign installer with SignPath
@@ -145,13 +145,164 @@ jobs:
         run: |
           $signedSetup = Get-ChildItem -LiteralPath signed-setup -Recurse -File -Filter '*.exe' | Select-Object -First 1
           if ($null -eq $signedSetup) { throw 'SignPath did not return a signed installer' }
-          Copy-Item -LiteralPath $signedSetup.FullName -Destination 'dist\RustLoad-Setup.exe' -Force
-          foreach ($file in @('dist\RustLoad.exe', 'dist\RustLoad-Setup.exe')) {
+          Copy-Item -LiteralPath $signedSetup.FullName -Destination 'dist\RustLoad-Setup-windows-x64.exe' -Force
+          foreach ($file in @('dist\RustLoad-windows-x64.exe', 'dist\RustLoad-Setup-windows-x64.exe')) {
             $signature = Get-AuthenticodeSignature -LiteralPath $file
             if ($signature.Status -ne 'Valid') { throw "Signature check failed for ${file}: $($signature.Status)" }
           }
-          $hash = (Get-FileHash -LiteralPath 'dist\RustLoad-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  RustLoad-Setup.exe" | Set-Content -LiteralPath 'dist\RustLoad-Setup.exe.sha256' -Encoding Ascii
+          $hash = (Get-FileHash -LiteralPath 'dist\RustLoad-Setup-windows-x64.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  RustLoad-Setup-windows-x64.exe" | Set-Content -LiteralPath 'dist\RustLoad-Setup-windows-x64.exe.sha256' -Encoding Ascii
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --lib -- --skip snapshots
+
+      - name: Build and package
+        env:
+          RUSTLOAD_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --bin rustload
+          mkdir -p dist
+          tar -czf dist/RustLoad-linux-x64.tar.gz -C target/release rustload
+          (cd dist && sha256sum RustLoad-linux-x64.tar.gz > RustLoad-linux-x64.tar.gz.sha256)
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --lib -- --skip snapshots
+
+      - name: Build and package
+        env:
+          RUSTLOAD_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          cargo build --release --bin rustload --target aarch64-apple-darwin
+          cargo build --release --bin rustload --target x86_64-apple-darwin
+          rm -rf RustLoad.app AppIcon.iconset dist
+          mkdir -p RustLoad.app/Contents/MacOS RustLoad.app/Contents/Resources dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/rustload \
+            target/x86_64-apple-darwin/release/rustload \
+            -output RustLoad.app/Contents/MacOS/RustLoad
+          chmod +x RustLoad.app/Contents/MacOS/RustLoad
+          mkdir -p AppIcon.iconset
+          for spec in "16 icon_16x16.png" "32 icon_16x16@2x.png" "32 icon_32x32.png" "64 icon_32x32@2x.png" "128 icon_128x128.png" "256 icon_128x128@2x.png" "256 icon_256x256.png" "512 icon_256x256@2x.png" "512 icon_512x512.png" "1024 icon_512x512@2x.png"; do
+            set -- $spec
+            sips -z "$1" "$1" assets/icon-256.png --out "AppIcon.iconset/$2" >/dev/null
+          done
+          iconutil -c icns AppIcon.iconset -o RustLoad.app/Contents/Resources/AppIcon.icns
+          VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          cat > RustLoad.app/Contents/Info.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>RustLoad</string>
+            <key>CFBundleDisplayName</key><string>RustLoad</string>
+            <key>CFBundleExecutable</key><string>RustLoad</string>
+            <key>CFBundleIdentifier</key><string>dev.rustload.RustLoad</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VERSION</string>
+            <key>CFBundleVersion</key><string>$VERSION</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - RustLoad.app
+          ditto -c -k --sequesterRsrc --keepParent RustLoad.app dist/RustLoad-macos-universal.zip
+          (cd dist && shasum -a 256 RustLoad-macos-universal.zip > RustLoad-macos-universal.zip.sha256)
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: dist
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-dist
+          path: dist
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -160,7 +311,13 @@ jobs:
           generate_release_notes: true
           body: |
             **Code signing policy:** [CODE_SIGNING.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING.md) · [Privacy policy](https://github.com/${{ github.repository }}/blob/main/PRIVACY.md)
+
+            **Downloads:** Windows x64 (`RustLoad-Setup-windows-x64.exe`, portable `RustLoad-windows-x64.exe`), Linux x64 (`RustLoad-linux-x64.tar.gz`), macOS universal (`RustLoad-macos-universal.zip`). Verify the `.sha256` file before running. The Windows build is unsigned until SignPath Foundation approval; the macOS bundle has an ad-hoc signature only.
           files: |
-            dist/RustLoad-Setup.exe
-            dist/RustLoad-Setup.exe.sha256
-            dist/RustLoad.exe
+            dist/RustLoad-Setup-windows-x64.exe
+            dist/RustLoad-Setup-windows-x64.exe.sha256
+            dist/RustLoad-windows-x64.exe
+            dist/RustLoad-linux-x64.tar.gz
+            dist/RustLoad-linux-x64.tar.gz.sha256
+            dist/RustLoad-macos-universal.zip
+            dist/RustLoad-macos-universal.zip.sha256

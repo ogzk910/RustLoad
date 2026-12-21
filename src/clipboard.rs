@@ -53,5 +53,30 @@ pub fn read_text() -> Option<String> {
 
 #[cfg(not(windows))]
 pub fn read_text() -> Option<String> {
-    None
+    use std::process::Command;
+
+    fn output(command: &str, args: &[&str]) -> Option<String> {
+        let output = Command::new(command).args(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        output("pbpaste", &[])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        output("wl-paste", &["--no-newline"])
+            .or_else(|| output("xclip", &["-selection", "clipboard", "-o"]))
+            .or_else(|| output("xsel", &["--clipboard", "--output"]))
+    }
+    #[cfg(not(any(target_os = "macos", unix)))]
+    {
+        None
+    }
 }

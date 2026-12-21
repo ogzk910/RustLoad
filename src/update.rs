@@ -14,8 +14,12 @@ pub const UPDATE_REPO: &str = match option_env!("RUSTLOAD_UPDATE_REPO") {
     None => "ogzk910/RustLoad",
 };
 
-pub const SETUP_ASSET: &str = "RustLoad-Setup.exe";
-pub const SHA256_ASSET: &str = "RustLoad-Setup.exe.sha256";
+pub const SETUP_ASSET: &str = "RustLoad-Setup-windows-x64.exe";
+pub const SHA256_ASSET: &str = "RustLoad-Setup-windows-x64.exe.sha256";
+
+pub fn releases_url() -> String {
+    format!("https://github.com/{UPDATE_REPO}/releases/latest")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateInfo {

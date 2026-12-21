@@ -17,23 +17,7 @@ pub struct Paths {
 
 impl Paths {
     pub fn system() -> Result<Self> {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|p| PathBuf::from(p).join("AppData").join("Local"))
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .context("не удалось определить папку локальных данных")?;
-        let profile = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .or_else(|| std::env::current_dir().ok())
-            .context("не удалось определить папку пользователя")?;
-        Ok(Self::custom(
-            local.join("RustLoad"),
-            profile.join("Downloads").join("RustLoad"),
-        ))
+        system_paths()
     }
 
     pub fn custom(data_dir: PathBuf, default_download_dir: PathBuf) -> Self {
@@ -70,6 +54,58 @@ impl Paths {
     pub fn log_file(&self) -> PathBuf {
         self.data_dir.join("rustload.log")
     }
+}
+
+#[cfg(target_os = "windows")]
+fn system_paths() -> Result<Paths> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .context("не удалось определить папку локальных данных")?;
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .context("не удалось определить папку пользователя")?;
+    Ok(Paths::custom(
+        local.join("RustLoad"),
+        profile.join("Downloads").join("RustLoad"),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn system_paths() -> Result<Paths> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .context("could not determine the user home folder")?;
+    Ok(Paths::custom(
+        home.join("Library")
+            .join("Application Support")
+            .join("RustLoad"),
+        home.join("Downloads").join("RustLoad"),
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_paths() -> Result<Paths> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .context("could not determine the user home folder")?;
+    let data_base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local").join("share"));
+    Ok(Paths::custom(
+        data_base.join("RustLoad"),
+        home.join("Downloads").join("RustLoad"),
+    ))
 }
 
 fn probe_file(dir: &Path) -> PathBuf {

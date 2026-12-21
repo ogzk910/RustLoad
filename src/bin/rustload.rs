@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -156,8 +156,8 @@ fn run() -> Result<()> {
     let config_exists = paths.config_file().is_file();
     let config = load_config(&paths.data_dir, defaults);
     let first_run = !config_exists;
-    let start_minimized =
-        config.behavior.start_minimized || raw_args.iter().any(|arg| arg == "--minimized");
+    let start_minimized = cfg!(windows)
+        && (config.behavior.start_minimized || raw_args.iter().any(|arg| arg == "--minimized"));
 
     let icon = egui::IconData {
         rgba: ICON_RGBA.to_vec(),

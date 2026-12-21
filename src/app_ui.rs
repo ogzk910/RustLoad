@@ -71,6 +71,7 @@ pub enum UiAction {
     ChooseLanguage(Language),
     CheckUpdates,
     StartUpdate,
+    OpenReleases,
     DismissWhatsNew,
     PauseAll,
     ResumeAll,
@@ -3927,9 +3928,9 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        // Start with Windows.
+                        // Start at login.
                         let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                        let title = pick(lang, "Запускать вместе с Windows", "Start with Windows");
+                        let title = pick(lang, "Запускать при входе в систему", "Start at login");
                         let hint = pick(
                             lang,
                             "Открывать RustLoad автоматически после входа в систему",
@@ -3949,31 +3950,34 @@ fn draw_settings_modal(
                         }
                         divider(ui, row);
 
-                        // Start minimized.
-                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                        let title = pick(
-                            lang,
-                            "Запускать свёрнутым в трей",
-                            "Start minimized to tray",
-                        );
-                        let hint = pick(
-                            lang,
-                            "Окно откроется только по нажатию на значок в трее",
-                            "The window opens only when you click the tray icon",
-                        );
-                        focus_ids.push(settings_checkbox_id(ui, row, "minimized"));
-                        if settings_checkbox(
-                            ui,
-                            row,
-                            "minimized",
-                            title,
-                            hint,
-                            draft.start_minimized,
-                            pal,
-                        ) {
-                            draft.start_minimized = !draft.start_minimized;
+                        // Start minimized to tray. The tray is Windows-only.
+                        if cfg!(windows) {
+                            let (row, _) =
+                                ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                            let title = pick(
+                                lang,
+                                "Запускать свёрнутым в трей",
+                                "Start minimized to tray",
+                            );
+                            let hint = pick(
+                                lang,
+                                "Окно откроется только по нажатию на значок в трее",
+                                "The window opens only when you click the tray icon",
+                            );
+                            focus_ids.push(settings_checkbox_id(ui, row, "minimized"));
+                            if settings_checkbox(
+                                ui,
+                                row,
+                                "minimized",
+                                title,
+                                hint,
+                                draft.start_minimized,
+                                pal,
+                            ) {
+                                draft.start_minimized = !draft.start_minimized;
+                            }
+                            divider(ui, row);
                         }
-                        divider(ui, row);
 
                         ui.add_space(16.0);
                         settings_section_title(
@@ -4212,102 +4216,143 @@ fn draw_settings_modal(
                         ui.add_space(16.0);
                         settings_section_title(ui, width, pick(lang, "Обновления", "Updates"), pal);
 
-                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                        let title = pick(
-                            lang,
-                            "Проверять обновления при запуске",
-                            "Check for updates at startup",
-                        );
-                        let hint = pick(
-                            lang,
-                            "Обращается к GitHub при запуске. Ручная проверка остаётся доступной",
-                            "Contacts GitHub at startup. Manual checks stay available",
-                        );
-                        focus_ids.push(settings_checkbox_id(ui, row, "auto_check_updates"));
-                        if settings_checkbox(
-                            ui,
-                            row,
-                            "auto_check_updates",
-                            title,
-                            hint,
-                            draft.auto_check_updates,
-                            pal,
-                        ) {
-                            draft.auto_check_updates = !draft.auto_check_updates;
-                        }
-                        divider(ui, row);
-
-                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                        let (status, status_color) = update_status_text(update, lang, pal);
-                        let btn_label = update_button_label(update, lang);
-                        let busy = matches!(
-                            update,
-                            UpdateView::Checking
-                                | UpdateView::Downloading { .. }
-                                | UpdateView::Installing { .. }
-                        );
-                        let actionable = matches!(update, UpdateView::Available { .. });
-                        let btn_w = if actionable {
-                            update_button_width(ui, &btn_label)
-                        } else {
-                            button_width(ui, &btn_label, ButtonKind::Secondary)
-                        };
-                        let btn_rect = Rect::from_min_size(
-                            pos2(row.right() - btn_w, row.center().y - 18.0),
-                            vec2(btn_w, 36.0),
-                        );
-                        let text_right = btn_rect.left() - 16.0;
-                        ui.painter().text(
-                            pos2(row.left(), row.top() + 20.0),
-                            Align2::LEFT_CENTER,
-                            format!("RustLoad {}", env!("CARGO_PKG_VERSION")),
-                            theme::font(FontWeight::Medium, 14.0),
-                            pal.text,
-                        );
-                        let status_rect = Rect::from_min_max(
-                            pos2(row.left(), row.top() + 30.0),
-                            pos2(text_right, row.top() + 50.0),
-                        );
-                        text_node(
-                            ui,
-                            status_rect,
-                            &status,
-                            theme::font(FontWeight::Regular, 12.0),
-                            status_color,
-                            Align2::LEFT_CENTER,
-                            Some(status_rect.width()),
-                            if status.is_empty() {
-                                None
-                            } else {
-                                Some(&status)
-                            },
-                        );
-                        if actionable {
-                            let tip = match update {
-                                UpdateView::Available { version, .. } => format!(
-                                    "{} {version}",
-                                    pick(lang, "Доступна версия", "Version available")
-                                ),
-                                _ => String::new(),
-                            };
-                            if update_button(ui, btn_rect, &btn_label, true, &tip, pal) {
-                                result = Some(SettingsAction::StartUpdate);
-                            }
-                        } else {
-                            let id = text_button_id(ui, &btn_label, btn_rect);
-                            focus_ids.push(id);
-                            if text_button_state(
+                        if cfg!(windows) {
+                            let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                            let title = pick(
+                                lang,
+                                "Проверять обновления при запуске",
+                                "Check for updates at startup",
+                            );
+                            let hint = pick(
+                                lang,
+                                "Обращается к GitHub при запуске. Ручная проверка остаётся доступной",
+                                "Contacts GitHub at startup. Manual checks stay available",
+                            );
+                            focus_ids.push(settings_checkbox_id(ui, row, "auto_check_updates"));
+                            if settings_checkbox(
                                 ui,
-                                btn_rect,
-                                &btn_label,
-                                ButtonKind::Secondary,
+                                row,
+                                "auto_check_updates",
+                                title,
+                                hint,
+                                draft.auto_check_updates,
                                 pal,
-                                !busy,
                             ) {
-                                result = Some(SettingsAction::CheckUpdates);
+                                draft.auto_check_updates = !draft.auto_check_updates;
                             }
+                            divider(ui, row);
+
+                            let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                            let (status, status_color) = update_status_text(update, lang, pal);
+                            let btn_label = update_button_label(update, lang);
+                            let busy = matches!(
+                                update,
+                                UpdateView::Checking
+                                    | UpdateView::Downloading { .. }
+                                    | UpdateView::Installing { .. }
+                            );
+                            let actionable = matches!(update, UpdateView::Available { .. });
+                            let btn_w = if actionable {
+                                update_button_width(ui, &btn_label)
+                            } else {
+                                button_width(ui, &btn_label, ButtonKind::Secondary)
+                            };
+                            let btn_rect = Rect::from_min_size(
+                                pos2(row.right() - btn_w, row.center().y - 18.0),
+                                vec2(btn_w, 36.0),
+                            );
+                            let text_right = btn_rect.left() - 16.0;
+                            ui.painter().text(
+                                pos2(row.left(), row.top() + 20.0),
+                                Align2::LEFT_CENTER,
+                                format!("RustLoad {}", env!("CARGO_PKG_VERSION")),
+                                theme::font(FontWeight::Medium, 14.0),
+                                pal.text,
+                            );
+                            let status_rect = Rect::from_min_max(
+                                pos2(row.left(), row.top() + 30.0),
+                                pos2(text_right, row.top() + 50.0),
+                            );
+                            text_node(
+                                ui,
+                                status_rect,
+                                &status,
+                                theme::font(FontWeight::Regular, 12.0),
+                                status_color,
+                                Align2::LEFT_CENTER,
+                                Some(status_rect.width()),
+                                if status.is_empty() {
+                                    None
+                                } else {
+                                    Some(&status)
+                                },
+                            );
+                            if actionable {
+                                let tip = match update {
+                                    UpdateView::Available { version, .. } => format!(
+                                        "{} {version}",
+                                        pick(lang, "Доступна версия", "Version available")
+                                    ),
+                                    _ => String::new(),
+                                };
+                                if update_button(ui, btn_rect, &btn_label, true, &tip, pal) {
+                                    result = Some(SettingsAction::StartUpdate);
+                                }
+                            } else {
+                                let id = text_button_id(ui, &btn_label, btn_rect);
+                                focus_ids.push(id);
+                                if text_button_state(
+                                    ui,
+                                    btn_rect,
+                                    &btn_label,
+                                    ButtonKind::Secondary,
+                                    pal,
+                                    !busy,
+                                ) {
+                                    result = Some(SettingsAction::CheckUpdates);
+                                }
+                            }
+                            divider(ui, row);
+                        } else {
+                            let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                            let status = pick(
+                                lang,
+                                "Автоматические обновления доступны в сборке для Windows. Новые версии для macOS и Linux публикуются на GitHub",
+                                "Automatic updates are available in the Windows build. New macOS and Linux versions are published on GitHub",
+                            );
+                            let btn_label = pick(lang, "Открыть релизы", "Open releases");
+                            let btn_w = button_width(ui, btn_label, ButtonKind::Secondary);
+                            let btn_rect = Rect::from_min_size(
+                                pos2(row.right() - btn_w, row.center().y - 18.0),
+                                vec2(btn_w, 36.0),
+                            );
+                            let text_right = btn_rect.left() - 16.0;
+                            ui.painter().text(
+                                pos2(row.left(), row.top() + 20.0),
+                                Align2::LEFT_CENTER,
+                                format!("RustLoad {}", env!("CARGO_PKG_VERSION")),
+                                theme::font(FontWeight::Medium, 14.0),
+                                pal.text,
+                            );
+                            let status_rect = Rect::from_min_max(
+                                pos2(row.left(), row.top() + 30.0),
+                                pos2(text_right, row.top() + 50.0),
+                            );
+                            text_node(
+                                ui,
+                                status_rect,
+                                status,
+                                theme::font(FontWeight::Regular, 12.0),
+                                pal.text_secondary,
+                                Align2::LEFT_CENTER,
+                                Some(status_rect.width()),
+                                Some(status),
+                            );
+                            if text_button(ui, btn_rect, btn_label, ButtonKind::Secondary, pal) {
+                                result = Some(SettingsAction::OpenReleases);
+                            }
+                            divider(ui, row);
                         }
-                        divider(ui, row);
                     });
             });
 
@@ -4351,6 +4396,7 @@ fn draw_settings_modal(
         Some(SettingsAction::Save(draft)) => actions.push(UiAction::SaveSettings(draft)),
         Some(SettingsAction::CheckUpdates) => actions.push(UiAction::CheckUpdates),
         Some(SettingsAction::StartUpdate) => actions.push(UiAction::StartUpdate),
+        Some(SettingsAction::OpenReleases) => actions.push(UiAction::OpenReleases),
         None => {}
     }
 }
@@ -4360,6 +4406,7 @@ enum SettingsAction {
     Save(SettingsDraft),
     CheckUpdates,
     StartUpdate,
+    OpenReleases,
 }
 
 fn update_button_label(update: &UpdateView, lang: Language) -> String {
@@ -4958,8 +5005,10 @@ mod tests {
         h.get_by_label("Русский");
         h.get_by_label("Тёмная");
         h.get_by_label("Светлая");
-        h.get_by_label("Запускать вместе с Windows");
-        h.get_by_label("Запускать свёрнутым в трей");
+        h.get_by_label("Запускать при входе в систему");
+        if cfg!(windows) {
+            h.get_by_label("Запускать свёрнутым в трей");
+        }
         h.get_by_label("Ставить на паузу после завершения");
         h.get_by_role_and_label(Role::TextInput, "Ограничение скачивания");
         h.get_by_role_and_label(Role::TextInput, "Ограничение отдачи");
@@ -4981,15 +5030,23 @@ mod tests {
             h.state().ui.settings.as_ref().unwrap().theme,
             ThemeMode::Light
         );
-        h.get_by_label("Запускать вместе с Windows").click();
+        h.get_by_label("Запускать при входе в систему").click();
         h.run();
         assert!(h.state().ui.settings.as_ref().unwrap().start_with_windows);
 
-        h.get_by_label("Проверить обновления").scroll_to_me();
-        h.run();
-        h.get_by_label("Проверить обновления").click();
-        h.run();
-        assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
+        if cfg!(windows) {
+            h.get_by_label("Проверить обновления").scroll_to_me();
+            h.run();
+            h.get_by_label("Проверить обновления").click();
+            h.run();
+            assert!(take_actions(&mut h).contains(&UiAction::CheckUpdates));
+        } else {
+            h.get_by_label("Открыть релизы").scroll_to_me();
+            h.run();
+            h.get_by_label("Открыть релизы").click();
+            h.run();
+            assert!(take_actions(&mut h).contains(&UiAction::OpenReleases));
+        }
 
         h.get_by_label("Сохранить").click();
         h.run();
@@ -5017,6 +5074,7 @@ mod tests {
         assert!(take_actions(&mut h).contains(&UiAction::CloseSettings));
     }
 
+    #[cfg(windows)]
     #[test]
     fn settings_update_check_and_error_state() {
         let mut state = UiState::new(base_snapshot(Vec::new()), ThemeMode::Dark);
@@ -5402,6 +5460,7 @@ mod tests {
         assert!(take_actions(&mut h).contains(&UiAction::DismissBanner));
     }
 
+    #[cfg(windows)]
     #[test]
     fn snapshots() {
         crate::test_support::suppress_test_crash_dumps();

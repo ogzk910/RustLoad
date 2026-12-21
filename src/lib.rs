@@ -8,12 +8,14 @@ pub mod engine;
 pub mod format;
 pub mod i18n;
 pub mod icons;
+#[cfg(windows)]
 pub mod install;
 pub mod ipc;
 pub mod model;
 pub mod paths;
 pub mod payload;
 pub mod rail;
+#[cfg(windows)]
 pub mod setup_ui;
 pub mod source;
 pub mod startup;

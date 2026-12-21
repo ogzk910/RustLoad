@@ -9,6 +9,7 @@ pub fn autostart_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
+#[cfg(windows)]
 fn normalized_command(raw: &str) -> String {
     raw.trim()
         .trim_matches('"')
@@ -65,13 +66,104 @@ pub use imp::{apply_autostart, apply_autostart_in, autostart_points_to};
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    use anyhow::Context;
+    use std::fs;
+    use std::path::PathBuf;
 
-    pub fn apply_autostart(_enabled: bool, _exe: &Path) -> Result<()> {
+    fn home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn autostart_file() -> Result<PathBuf> {
+        home_dir()
+            .map(|home| {
+                home.join("Library")
+                    .join("LaunchAgents")
+                    .join("com.rustload.RustLoad.plist")
+            })
+            .context("could not determine the user home folder")
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn autostart_file() -> Result<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| home_dir().map(|home| home.join(".config")))
+            .context("could not determine the user config folder")?;
+        Ok(base.join("autostart").join("rustload.desktop"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn autostart_contents(exe: &Path) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.rustload.RustLoad</string>
+  <key>ProgramArguments</key><array><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#,
+            xml_escape(&exe.to_string_lossy())
+        )
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn autostart_contents(exe: &Path) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=RustLoad\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+            autostart_command(exe)
+        )
+    }
+
+    pub fn apply_autostart(enabled: bool, exe: &Path) -> Result<()> {
+        let path = autostart_file()?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("could not create {}", parent.display()))?;
+            }
+            fs::write(&path, autostart_contents(exe))
+                .with_context(|| format!("could not write {}", path.display()))?;
+        } else if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("could not remove {}", path.display()))?;
+        }
         Ok(())
     }
 
-    pub fn autostart_points_to(_exe: &Path) -> bool {
-        false
+    pub fn autostart_points_to(exe: &Path) -> bool {
+        let Ok(path) = autostart_file() else {
+            return false;
+        };
+        let Ok(contents) = fs::read_to_string(path) else {
+            return false;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            contents.contains(&format!(
+                "<string>{}</string>",
+                xml_escape(&exe.to_string_lossy())
+            ))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            contents.contains(&format!("Exec={}", autostart_command(exe)))
+        }
     }
 }
 

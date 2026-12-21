@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows build and tests
+    name: Windows x64
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -34,10 +34,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --features windows-installer -- -D warnings
 
       - name: Tests
-        run: cargo test --all-targets
+        run: cargo test --all-targets --features windows-installer
 
       - name: Build installer
         shell: powershell
@@ -48,10 +48,74 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: RustLoad-Windows
+          name: RustLoad-Windows-x64
           path: |
-            dist/RustLoad-Setup.exe
-            dist/RustLoad-Setup.exe.sha256
-            dist/RustLoad.exe
+            dist/RustLoad-Setup-windows-x64.exe
+            dist/RustLoad-Setup-windows-x64.exe.sha256
+            dist/RustLoad-windows-x64.exe
           if-no-files-found: error
           retention-days: 14
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --lib -- --skip snapshots
+
+      - name: Build binary
+        run: cargo build --release --bin rustload
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --lib -- --skip snapshots
+
+      - name: Build universal binary
+        run: |
+          cargo build --release --bin rustload --target aarch64-apple-darwin
+          cargo build --release --bin rustload --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/rustload \
+            target/x86_64-apple-darwin/release/rustload \
+            -output target/rustload-macos-universal

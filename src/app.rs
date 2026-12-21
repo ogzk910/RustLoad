@@ -22,7 +22,7 @@ use crate::store::{
 };
 use crate::taskbar::TaskbarProgress;
 use crate::theme::{self, ThemeMode};
-use crate::tray::{Tray, open_url};
+use crate::tray::{Tray, open_path, open_url};
 use crate::update::{self, UpdateInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,14 +227,15 @@ impl RustLoadApp {
         let _ = std::fs::create_dir_all(&updates_dir);
         update::cleanup_old_installers(&updates_dir);
         let (update_tx, update_rx) = channel();
-        if config.behavior.auto_check_updates {
+        let check_updates = cfg!(windows) && config.behavior.auto_check_updates;
+        if check_updates {
             spawn_update_check(update_tx.clone(), cc.egui_ctx.clone());
         }
 
         let mut ui = UiState::new(snapshot, theme);
         ui.lang = config.language;
         ui.language_chooser = first_run;
-        ui.update = if config.behavior.auto_check_updates {
+        ui.update = if check_updates {
             UpdateView::Checking
         } else {
             UpdateView::Idle
@@ -738,10 +739,8 @@ impl RustLoadApp {
             UiAction::ResumeAll => self.handle.send(EngineCommand::ResumeAll),
             UiAction::Retry(hash) => self.handle.send(EngineCommand::Retry(hash)),
             UiAction::OpenFolder(path) => {
-                if path.is_dir()
-                    && let Err(err) = Command::new("explorer.exe").arg(&path).spawn()
-                {
-                    tracing::warn!(error = %err, "failed to open explorer");
+                if path.is_dir() {
+                    open_path(&path);
                 }
             }
             UiAction::ConfirmRemove {
@@ -772,6 +771,7 @@ impl RustLoadApp {
             UiAction::ChooseLanguage(lang) => self.choose_language(lang, ctx),
             UiAction::CheckUpdates => self.start_update_check(ctx),
             UiAction::StartUpdate => self.start_update_download(ctx),
+            UiAction::OpenReleases => open_url(&update::releases_url()),
             UiAction::DismissWhatsNew => {
                 self.ui.whats_new = None;
             }

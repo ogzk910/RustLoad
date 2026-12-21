@@ -1052,6 +1052,13 @@ mod imp {
             );
         }
     }
+
+    pub fn open_path(path: &std::path::Path) {
+        use std::process::Command;
+        if let Err(err) = Command::new("explorer.exe").arg(path).spawn() {
+            tracing::warn!(error = %err, "failed to open folder");
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1081,10 +1088,29 @@ mod imp {
         }
     }
 
-    pub fn open_url(_url: &str) {}
+    fn launch_command(program: &str, argument: &std::ffi::OsStr) {
+        use std::process::Command;
+        if let Err(err) = Command::new(program).arg(argument).spawn() {
+            tracing::warn!(error = %err, program, "failed to launch system opener");
+        }
+    }
+
+    pub fn open_url(url: &str) {
+        #[cfg(target_os = "macos")]
+        launch_command("open", url.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        launch_command("xdg-open", url.as_ref());
+    }
+
+    pub fn open_path(path: &std::path::Path) {
+        #[cfg(target_os = "macos")]
+        launch_command("open", path.as_os_str());
+        #[cfg(not(target_os = "macos"))]
+        launch_command("xdg-open", path.as_os_str());
+    }
 }
 
-pub use imp::{Tray, open_url};
+pub use imp::{Tray, open_path, open_url};
 
 #[cfg(test)]
 mod tests {
