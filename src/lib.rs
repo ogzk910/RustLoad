@@ -21,7 +21,7 @@ pub mod source;
 pub mod startup;
 pub mod store;
 pub mod taskbar;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]

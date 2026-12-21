@@ -112,9 +112,6 @@ pub fn suppress_test_crash_dumps() {
     }
 }
 
-#[cfg(not(windows))]
-pub fn suppress_test_crash_dumps() {}
-
 pub fn write_file(path: &Path, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dir");

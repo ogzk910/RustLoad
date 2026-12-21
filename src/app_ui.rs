@@ -4686,6 +4686,7 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
     fn sample_speed_history() -> VecDeque<u64> {
         let mib = 1024.0 * 1024.0;
         (0..160)

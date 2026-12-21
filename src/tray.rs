@@ -1,6 +1,8 @@
 use crate::engine::EngineHandle;
 use crate::format::format_speed_lang;
-use crate::i18n::{Language, pick};
+use crate::i18n::Language;
+#[cfg(windows)]
+use crate::i18n::pick;
 use crate::model::EngineSnapshot;
 
 pub fn tooltip_for_snapshot(snapshot: &EngineSnapshot) -> String {
@@ -25,6 +27,7 @@ pub fn tooltip_for_snapshot(snapshot: &EngineSnapshot) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn is_finished_status(status: &crate::model::TorrentStatus) -> bool {
     matches!(
         status,
@@ -32,6 +35,7 @@ fn is_finished_status(status: &crate::model::TorrentStatus) -> bool {
     )
 }
 
+#[cfg(any(windows, test))]
 fn completion_balloon(lang: Language, names: &[String]) -> (String, String) {
     if names.len() == 1 {
         let name = &names[0];
