@@ -24,11 +24,19 @@ First public release.
 - Queue restoration after restart and one automatic retry for rows saved in the error state.
 - Hardware auto-tuning for engine threads, peer limit, and concurrent initialization.
 - System tray: closing the window during active downloads keeps them running, with Open and Exit in the tray menu.
-- Flow logo and a 14-icon SVG set on a 24 grid, drawn as clean vector paths.
+- Flow logo and a 16-icon SVG set on a 24 grid, drawn as clean vector paths, including the settings gear and the upload arrow.
 - Neutral dark and light palette with one orange-red accent.
+- Magnet links: accepted as arguments, through a second instance, via the registered `magnet:` handler, and from the clipboard with the Paste magnet button or `Ctrl+V`, with a cancellable metadata wait and the shared file and folder picker afterwards.
+- Visible seeding after 100%: Seeding status, upload speed, ratio, and uploaded amount; pause stops seeding, while the ratio limit and pause-after-completion show Completed.
+- Download queue: Concurrent downloads setting and Queued status. Unfinished downloads start in the order they were added, active downloads are not preempted, and seeding or completed torrents do not take download slots.
+- Network settings: listening port (empty means 42413 or a free port), SOCKS5 proxy, and UPnP toggle. Changes apply after restart; if an explicit port is busy, RustLoad picks a free port and shows a notice.
+- Russian and English installer with edited wording, `magnet:` association with rollback on failure, and removal of `rustload.exe` firewall rules on uninstall.
+- Authenticode release signing support: `scripts\sign-file.ps1` and `scripts\build.ps1` sign `rustload.exe` before packing and `RustLoad-Setup.exe` after packing via a PFX or certificate thumbprint with timestamping; the release workflow supports PFX secrets and removes the temporary certificate after the build.
 - Installer with desktop and Start menu shortcut options, optional launch after install, app registration in Windows Search and Open With, uninstall script, and rollback on failure.
 - Antivirus quarantine recovery with error 225 explanation and a check that `rustload.exe` still exists after installation.
 - GitHub Actions: formatting, Clippy, tests, installer build, and release publishing on tags. Documentation, MIT license, and community files.
+
+- Test infrastructure cleans temporary folders after crashes and excludes test binaries from Windows Error Reporting so snapshot tests do not leave dumps in `CrashDumps`.
 
 ### Fixed
 

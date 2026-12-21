@@ -13,9 +13,16 @@ $stub = "$root\target\release\rustload-setup.exe"
 $app = "$root\target\release\rustload.exe"
 $out = "$root\dist\RustLoad-Setup.exe"
 $portable = "$root\dist\RustLoad.exe"
+$signScript = Join-Path $PSScriptRoot 'sign-file.ps1'
+
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -Path $app
+if ($LASTEXITCODE -ne 0) { throw 'Failed to sign rustload.exe' }
 
 $pack = Start-Process -FilePath $stub -ArgumentList "pack `"$stub`" `"$app`" `"$out`"" -Wait -PassThru -WindowStyle Hidden
 if ($pack.ExitCode -ne 0) { throw 'Failed to pack RustLoad-Setup.exe' }
+
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -Path $out
+if ($LASTEXITCODE -ne 0) { throw 'Failed to sign RustLoad-Setup.exe' }
 
 Copy-Item -LiteralPath $app -Destination $portable -Force
 $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()

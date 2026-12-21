@@ -415,8 +415,7 @@ mod tests {
         let tmp = TempDir::new("ipc-magnet");
         let (tx, mut rx) = unbounded_channel::<EngineCommand>();
         let server = start_ipc_server(tmp.path(), tx).unwrap();
-        let magnet =
-            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_owned();
+        let magnet = "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".to_owned();
         let items = vec![
             r"C:\Downloads\a.torrent".to_owned(),
             magnet.clone(),

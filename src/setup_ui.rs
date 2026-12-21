@@ -57,9 +57,7 @@ fn step_label(step: InstallStep, lang: Language) -> &'static str {
     match step {
         InstallStep::Files => pick(lang, "Копируем файлы", "Copying files"),
         InstallStep::Shortcut => pick(lang, "Создаём ярлык", "Creating shortcuts"),
-        InstallStep::Association => {
-            pick(lang, "Настраиваем ссылки", "Registering link handlers")
-        }
+        InstallStep::Association => pick(lang, "Настраиваем ссылки", "Registering link handlers"),
         InstallStep::UninstallEntry => pick(lang, "Завершаем", "Finishing"),
     }
 }
@@ -254,24 +252,38 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             let mut checkbox_top = field_top + 44.0 + 20.0;
             let checkbox_w = right - left;
             let options: [(&mut bool, &str); 4] = [
-                (&mut state.associate, pick(
-                    lang,
-                    "Открывать .torrent и magnet в RustLoad",
-                    "Open .torrent and magnet links in RustLoad",
-                ),),
+                (
+                    &mut state.associate,
+                    pick(
+                        lang,
+                        "Открывать .torrent и magnet в RustLoad",
+                        "Open .torrent and magnet links in RustLoad",
+                    ),
+                ),
                 (
                     &mut state.desktop_shortcut,
-                    pick(lang, "Создать ярлык на Рабочем столе", "Create a desktop shortcut"),
+                    pick(
+                        lang,
+                        "Создать ярлык на Рабочем столе",
+                        "Create a desktop shortcut",
+                    ),
                 ),
                 (
                     &mut state.start_menu_shortcut,
-                    pick(lang, "Добавить ярлык в меню «Пуск»", "Add a Start menu shortcut"),
+                    pick(
+                        lang,
+                        "Добавить ярлык в меню «Пуск»",
+                        "Add a Start menu shortcut",
+                    ),
                 ),
-                (&mut state.launch, pick(
-                    lang,
-                    "Открыть RustLoad сразу после установки",
-                    "Launch RustLoad after installation",
-                ),),
+                (
+                    &mut state.launch,
+                    pick(
+                        lang,
+                        "Открыть RustLoad сразу после установки",
+                        "Launch RustLoad after installation",
+                    ),
+                ),
             ];
             for (checked, label) in options {
                 let checkbox_rect =
@@ -476,7 +488,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                pick(lang, "RustLoad уже установлен", "RustLoad is already installed"),
+                pick(
+                    lang,
+                    "RustLoad уже установлен",
+                    "RustLoad is already installed",
+                ),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -538,13 +554,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             let remove_w = button_width(ui, remove_label, ButtonKind::Danger);
             let remove_rect =
                 Rect::from_min_size(pos2(right - remove_w, button_y), vec2(remove_w, 44.0));
-            if text_button(
-                ui,
-                remove_rect,
-                remove_label,
-                ButtonKind::Danger,
-                &pal,
-            ) {
+            if text_button(ui, remove_rect, remove_label, ButtonKind::Danger, &pal) {
                 actions.push(SetupAction::StartUninstall);
             }
         }
@@ -633,7 +643,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                pick(lang, "Удаление не завершено", "Uninstallation not completed"),
+                pick(
+                    lang,
+                    "Удаление не завершено",
+                    "Uninstallation not completed",
+                ),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -789,7 +803,8 @@ mod tests {
     fn keyboard_toggles_checkbox_and_activates_button() {
         let mut h = harness(choose_state());
         h.run();
-        h.get_by_label("Открывать .torrent и magnet в RustLoad").focus();
+        h.get_by_label("Открывать .torrent и magnet в RustLoad")
+            .focus();
         h.run();
         h.key_press(egui::Key::Space);
         h.run();
@@ -975,6 +990,7 @@ mod tests {
 
     #[test]
     fn snapshots() {
+        crate::test_support::suppress_test_crash_dumps();
         let _gpu = crate::SNAPSHOT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

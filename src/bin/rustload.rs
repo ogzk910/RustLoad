@@ -42,9 +42,9 @@ fn torrent_sources_from_args<I: IntoIterator<Item = String>>(args: I) -> Vec<Tor
         .filter(|arg| !arg.starts_with('-'))
         .filter_map(|arg| parse_source(&arg))
         .map(|source| match source {
-            TorrentSource::File(path) => TorrentSource::File(
-                std::path::absolute(&path).unwrap_or(path),
-            ),
+            TorrentSource::File(path) => {
+                TorrentSource::File(std::path::absolute(&path).unwrap_or(path))
+            }
             TorrentSource::Magnet(uri) => TorrentSource::Magnet(uri),
         })
         .collect()

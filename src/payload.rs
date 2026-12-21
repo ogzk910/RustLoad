@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -23,7 +23,7 @@ pub fn encode_footer(payload_len: u64, sha256: [u8; 32]) -> [u8; FOOTER_LEN] {
     footer
 }
 
-pub fn decode_footer(file_len: u64, footer: &[u8]) -> Result<PayloadInfo> {
+pub fn decode_footer_at(footer_offset: u64, footer: &[u8]) -> Result<PayloadInfo> {
     if footer.len() != FOOTER_LEN {
         bail!("некорректная длина футера установщика");
     }
@@ -33,12 +33,7 @@ pub fn decode_footer(file_len: u64, footer: &[u8]) -> Result<PayloadInfo> {
     let payload_len = u64::from_le_bytes(footer[..8].try_into().expect("8 bytes"));
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&footer[8..40]);
-
-    let footer_len = FOOTER_LEN as u64;
-    let payload_end = file_len
-        .checked_sub(footer_len)
-        .context("файл короче футера установщика")?;
-    let payload_offset = payload_end
+    let payload_offset = footer_offset
         .checked_sub(payload_len)
         .context("длина payload больше размера файла")?;
     Ok(PayloadInfo {
@@ -46,6 +41,13 @@ pub fn decode_footer(file_len: u64, footer: &[u8]) -> Result<PayloadInfo> {
         payload_len,
         sha256,
     })
+}
+
+pub fn decode_footer(file_len: u64, footer: &[u8]) -> Result<PayloadInfo> {
+    let footer_offset = file_len
+        .checked_sub(FOOTER_LEN as u64)
+        .context("файл короче футера установщика")?;
+    decode_footer_at(footer_offset, footer)
 }
 
 fn copy_stream<R: Read, W: Write>(
@@ -96,27 +98,32 @@ pub fn pack_files(stub: &Path, payload: &Path, out: &Path) -> Result<()> {
 }
 
 pub fn read_embedded_payload(exe: &Path) -> Result<Vec<u8>> {
-    let mut file =
-        File::open(exe).with_context(|| format!("не удалось открыть {}", exe.display()))?;
-    let file_len = file.metadata()?.len();
-    if file_len < FOOTER_LEN as u64 {
+    let data = fs::read(exe).with_context(|| format!("не удалось открыть {}", exe.display()))?;
+    if data.len() < FOOTER_LEN {
         bail!("в файле нет данных установщика RustLoad");
     }
-    file.seek(SeekFrom::Start(file_len - FOOTER_LEN as u64))?;
-    let mut footer = [0u8; FOOTER_LEN];
-    file.read_exact(&mut footer)?;
-    let info = decode_footer(file_len, &footer)?;
+    // Authenticode appends its certificate after our footer, so the footer
+    // is found from the end instead of requiring it to be the last 48 bytes.
+    let footer_start = data
+        .windows(FOOTER_LEN)
+        .rposition(|window| &window[40..48] == FOOTER_MAGIC)
+        .context("в файле нет данных установщика RustLoad")?;
+    let info = decode_footer_at(
+        footer_start as u64,
+        &data[footer_start..footer_start + FOOTER_LEN],
+    )?;
     let len = usize::try_from(info.payload_len).context("payload слишком большой")?;
-    file.seek(SeekFrom::Start(info.payload_offset))?;
-
-    let mut payload = vec![0u8; len];
-    file.read_exact(&mut payload)
-        .context("не удалось прочитать payload установщика")?;
-    let digest: [u8; 32] = Sha256::digest(&payload).into();
+    let start = usize::try_from(info.payload_offset).context("payload слишком большой")?;
+    let end = start
+        .checked_add(len)
+        .filter(|end| *end <= footer_start)
+        .context("длина payload больше размера файла")?;
+    let payload = &data[start..end];
+    let digest: [u8; 32] = Sha256::digest(payload).into();
     if digest != info.sha256 {
         bail!("контрольная сумма установочного файла не совпадает");
     }
-    Ok(payload)
+    Ok(payload.to_vec())
 }
 
 #[cfg(test)]
@@ -137,6 +144,24 @@ mod tests {
         pack_files(&stub, &app, &out).unwrap();
         assert_eq!(fs::read(&out).unwrap().len(), 4 + 13 + 48);
         assert_eq!(read_embedded_payload(&out).unwrap(), b"hello payload");
+    }
+
+    #[test]
+    fn reads_payload_with_trailing_authenticode_signature() {
+        let tmp = TempDir::new("payload-signed");
+        let stub = tmp.join("stub.exe");
+        let app = tmp.join("app.exe");
+        let out = tmp.join("setup.exe");
+        write_file(&stub, b"STUB");
+        write_file(&app, b"signed payload");
+        pack_files(&stub, &app, &out).unwrap();
+        let mut bytes = fs::read(&out).unwrap();
+        bytes.extend_from_slice(&[0xAB; 4096]);
+        fs::write(&out, bytes).unwrap();
+        assert_eq!(
+            read_embedded_payload(&out).unwrap(),
+            b"signed payload".to_vec()
+        );
     }
 
     #[test]

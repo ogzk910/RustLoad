@@ -10,12 +10,12 @@ use anyhow::Result;
 use eframe::egui;
 
 use rustload::app::theme_from_choice;
+use rustload::i18n::{Language, pick, system_language};
 use rustload::install::{
     InstallLayout, InstallRequest, InstallStep, association_user_choice_conflict,
     default_install_dir, detect_installed, install_app, run_uninstall_script, uninstall_survey_url,
     update_installed_app, wait_for_process_exit,
 };
-use rustload::i18n::{Language, pick, system_language};
 use rustload::payload::{pack_files, read_embedded_payload};
 use rustload::setup_ui::{SetupAction, SetupStage, SetupState, draw_setup};
 use rustload::store::system_theme;
@@ -400,8 +400,7 @@ impl SetupApp {
                     }
                     Err(err) => {
                         self.state.launch = true;
-                        self.state.stage =
-                            SetupStage::Failed(launch_error(&err, self.state.lang));
+                        self.state.stage = SetupStage::Failed(launch_error(&err, self.state.lang));
                     }
                 }
             }
@@ -467,11 +466,7 @@ fn run_gui() -> Result<()> {
         } else if has_payload {
             (SetupStage::Choose, default_dir, None)
         } else {
-            (
-                SetupStage::Failed(payload_error(lang)),
-                default_dir,
-                None,
-            )
+            (SetupStage::Failed(payload_error(lang)), default_dir, None)
         };
     let initial = SetupState {
         lang,

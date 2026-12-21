@@ -329,13 +329,7 @@ fn set_default(reg: &RegKey, subkey: &str, value: &str, lang: Language) -> Resul
     Ok(())
 }
 
-fn set_string(
-    reg: &RegKey,
-    subkey: &str,
-    name: &str,
-    value: &str,
-    lang: Language,
-) -> Result<()> {
+fn set_string(reg: &RegKey, subkey: &str, name: &str, value: &str, lang: Language) -> Result<()> {
     let (key, _) = reg.create_subkey(subkey).with_context(|| {
         choose(
             lang,
@@ -394,7 +388,14 @@ fn protected_dirs() -> Vec<PathBuf> {
 
 pub fn validate_install_dir(dir: &Path, lang: Language) -> Result<()> {
     if dir.as_os_str().is_empty() {
-        bail!("{}", pick(lang, "укажите папку установки", "choose an installation folder"));
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "укажите папку установки",
+                "choose an installation folder"
+            )
+        );
     }
     if dir.exists() && !dir.is_dir() {
         bail!(
@@ -407,7 +408,14 @@ pub fn validate_install_dir(dir: &Path, lang: Language) -> Result<()> {
         );
     }
     let Some(norm) = normalized_path(dir) else {
-        bail!("{}", pick(lang, "некорректный путь установки", "invalid installation path"));
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "некорректный путь установки",
+                "invalid installation path"
+            )
+        );
     };
     if dir.parent().is_none() || norm.len() <= 3 {
         bail!(
@@ -600,7 +608,10 @@ fn install_app_inner(
         choose(
             lang,
             format!("папка установки недоступна: {}", install_dir.display()),
-            format!("installation folder is unavailable: {}", install_dir.display()),
+            format!(
+                "installation folder is unavailable: {}",
+                install_dir.display()
+            ),
         )
     })?;
 
@@ -718,24 +729,28 @@ fn install_app_inner(
                 &reg,
                 &format!("{progid_path}\\DefaultIcon"),
                 &format!("\"{exe_str}\",0"),
-             lang)?;
+                lang,
+            )?;
             set_default(
                 &reg,
                 &format!("{progid_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
-             lang)?;
+                lang,
+            )?;
             set_default(&reg, &magnet_path, "URL:BitTorrent Magnet Link", lang)?;
             set_string(&reg, &magnet_path, "URL Protocol", "", lang)?;
             set_default(
                 &reg,
                 &format!("{magnet_path}\\DefaultIcon"),
                 &format!("\"{exe_str}\",0"),
-             lang)?;
+                lang,
+            )?;
             set_default(
                 &reg,
                 &format!("{magnet_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
-             lang)?;
+                lang,
+            )?;
             notify_shell_association_changed();
             progress(0.9, InstallStep::Association);
             if fail_after == Some(InstallStep::Association) {
@@ -750,14 +765,21 @@ fn install_app_inner(
         let install_str = install_dir.to_string_lossy();
         let script_path = install_dir.join("uninstall.ps1");
         set_string(&reg, uninstall_key, "DisplayName", "RustLoad", lang)?;
-        set_string(&reg, uninstall_key, "DisplayVersion", &request.app_version, lang)?;
+        set_string(
+            &reg,
+            uninstall_key,
+            "DisplayVersion",
+            &request.app_version,
+            lang,
+        )?;
         set_string(&reg, uninstall_key, "InstallLocation", &install_str, lang)?;
         set_string(
             &reg,
             uninstall_key,
             "DisplayIcon",
             &format!("\"{exe_str}\",0"),
-         lang)?;
+            lang,
+        )?;
         set_string(
             &reg,
             uninstall_key,
@@ -766,7 +788,8 @@ fn install_app_inner(
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
                 script_path.display()
             ),
-         lang)?;
+            lang,
+        )?;
         let (key, _) = reg.create_subkey(uninstall_key).with_context(|| {
             choose(
                 lang,
@@ -791,14 +814,22 @@ fn install_app_inner(
             &reg,
             &format!("{application_key}\\shell\\open\\command"),
             &format!("\"{exe_str}\" \"%1\""),
-         lang)?;
+            lang,
+        )?;
         set_default(
             &reg,
             &format!("{application_key}\\DefaultIcon"),
             &format!("\"{exe_str}\",0"),
-         lang)?;
+            lang,
+        )?;
         if request.associate {
-            set_string(&reg, &application_key, "ApplicationCompany", "RustLoad", lang)?;
+            set_string(
+                &reg,
+                &application_key,
+                "ApplicationCompany",
+                "RustLoad",
+                lang,
+            )?;
             set_string(&reg, &application_key, "ApplicationName", "RustLoad", lang)?;
             let (supported, _) = reg
                 .create_subkey(format!("{application_key}\\SupportedTypes"))
@@ -915,7 +946,10 @@ pub fn update_installed_app(
         choose(
             lang,
             format!("папка установки недоступна: {}", install_dir.display()),
-            format!("installation folder is unavailable: {}", install_dir.display()),
+            format!(
+                "installation folder is unavailable: {}",
+                install_dir.display()
+            ),
         )
     })?;
     let tmp_exe = target_exe.with_extension("exe.new");
@@ -938,9 +972,12 @@ pub fn update_installed_app(
             "could not write rustload.exe",
         ))?;
     }
-    if let Err(err) =
-        replace_file_with_retry(&tmp_exe, target_exe, std::time::Duration::from_secs(25), lang)
-    {
+    if let Err(err) = replace_file_with_retry(
+        &tmp_exe,
+        target_exe,
+        std::time::Duration::from_secs(25),
+        lang,
+    ) {
         let _ = fs::remove_file(&tmp_exe);
         return Err(err);
     }
@@ -970,14 +1007,27 @@ pub fn update_installed_app(
         ))?;
         let exe_str = target_exe.to_string_lossy();
         let install_str = install_dir.to_string_lossy();
-        set_string(&reg, &layout.uninstall_key, "DisplayVersion", app_version, lang)?;
-        set_string(&reg, &layout.uninstall_key, "InstallLocation", &install_str, lang)?;
+        set_string(
+            &reg,
+            &layout.uninstall_key,
+            "DisplayVersion",
+            app_version,
+            lang,
+        )?;
+        set_string(
+            &reg,
+            &layout.uninstall_key,
+            "InstallLocation",
+            &install_str,
+            lang,
+        )?;
         set_string(
             &reg,
             &layout.uninstall_key,
             "DisplayIcon",
             &format!("\"{exe_str}\",0"),
-         lang)?;
+            lang,
+        )?;
         set_string(
             &reg,
             &layout.uninstall_key,
@@ -986,7 +1036,8 @@ pub fn update_installed_app(
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
                 script_path.display()
             ),
-         lang)?;
+            lang,
+        )?;
         if let Ok(key) =
             reg.open_subkey_with_flags(&layout.uninstall_key, winreg::enums::KEY_SET_VALUE)
         {
@@ -1003,12 +1054,14 @@ pub fn update_installed_app(
             &reg,
             &format!("{application_key}\\shell\\open\\command"),
             &exe_quoted,
-         lang);
+            lang,
+        );
         let _ = set_default(
             &reg,
             &format!("{application_key}\\DefaultIcon"),
             &format!("\"{exe_str}\",0"),
-         lang);
+            lang,
+        );
     }
     Ok(())
 }
@@ -2046,7 +2099,10 @@ mod tests {
         let english = validate_install_dir(Path::new(""), Language::English)
             .unwrap_err()
             .to_string();
-        assert!(english.contains("choose an installation folder"), "{english}");
+        assert!(
+            english.contains("choose an installation folder"),
+            "{english}"
+        );
         let russian = validate_install_dir(Path::new(""), Language::Russian)
             .unwrap_err()
             .to_string();

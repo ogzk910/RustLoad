@@ -722,7 +722,12 @@ async fn open_session(
                     session_options(data_dir, tuning, speed, network, 0),
                 )
                 .await
-                .with_context(|| format!("не удалось открыть порт {preferred}: {}", short_error(&first)))?;
+                .with_context(|| {
+                    format!(
+                        "не удалось открыть порт {preferred}: {}",
+                        short_error(&first)
+                    )
+                })?;
                 Ok((session, Some(preferred)))
             }
         };
@@ -997,10 +1002,11 @@ impl Engine {
                     current.stats().state,
                     TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
                 );
-                if record.paused && !is_paused {
-                    if let Err(err) = session.pause(current).await {
-                        warn!(error = %short_error(&err), "failed to pause restored torrent");
-                    }
+                if record.paused
+                    && !is_paused
+                    && let Err(err) = session.pause(current).await
+                {
+                    warn!(error = %short_error(&err), "failed to pause restored torrent");
                 }
             }
 
@@ -1372,9 +1378,7 @@ impl Engine {
                 handle.stats().state,
                 TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
             );
-            if active
-                && let Err(err) = session.pause(&handle).await
-            {
+            if active && let Err(err) = session.pause(&handle).await {
                 warn!(error = %short_error(&err), "failed to pause torrent");
                 continue;
             }
@@ -1582,10 +1586,9 @@ impl Engine {
             return;
         };
         let duplicate = self.row_index(&info_hash).is_some()
-            || self
-                .pending_add
-                .as_ref()
-                .is_some_and(|pending| pending.items.iter().any(|item| item.info_hash == info_hash))
+            || self.pending_add.as_ref().is_some_and(|pending| {
+                pending.items.iter().any(|item| item.info_hash == info_hash)
+            })
             || self
                 .pending_magnet
                 .as_ref()
@@ -2137,7 +2140,10 @@ impl Engine {
     fn publish_snapshot(&mut self) {
         let mut state_changed = false;
         let mut views = Vec::with_capacity(self.rows.len());
-        let pending_magnet = self.pending_magnet.as_ref().map(|pending| pending.label.clone());
+        let pending_magnet = self
+            .pending_magnet
+            .as_ref()
+            .map(|pending| pending.label.clone());
         for row in &mut self.rows {
             let handle_opt = row.handle.clone();
             let (
@@ -2170,7 +2176,8 @@ impl Engine {
                         }
                     }
                     let status = match stats.state {
-                        TorrentStatsState::Initializing { paused: true } | TorrentStatsState::Paused
+                        TorrentStatsState::Initializing { paused: true }
+                        | TorrentStatsState::Paused
                             if row.queued =>
                         {
                             TorrentStatus::Queued
@@ -2542,9 +2549,7 @@ mod tests {
         handle.send(EngineCommand::ConfirmAdd);
 
         let snap = wait_until(&handle, Duration::from_secs(30), |s| {
-            s.torrents
-                .iter()
-                .any(|t| is_finished(&t.status))
+            s.torrents.iter().any(|t| is_finished(&t.status))
         });
         assert_eq!(snap.torrents.len(), 1);
         let row = &snap.torrents[0];
@@ -2571,9 +2576,7 @@ mod tests {
 
         handle.send(EngineCommand::Resume(info_hash.clone()));
         wait_until(&handle, Duration::from_secs(30), |s| {
-            s.torrents
-                .iter()
-                .any(|t| is_finished(&t.status))
+            s.torrents.iter().any(|t| is_finished(&t.status))
         });
 
         handle.shutdown();
@@ -2583,10 +2586,7 @@ mod tests {
             Arc::new(|| {}),
         );
         let restored = wait_until(&handle, Duration::from_secs(30), |s| {
-            s.load == LoadState::Ready
-                && s.torrents
-                    .iter()
-                    .any(|t| is_finished(&t.status))
+            s.load == LoadState::Ready && s.torrents.iter().any(|t| is_finished(&t.status))
         });
         assert_eq!(restored.torrents.len(), 1);
         assert!(personal.join("payload.bin").is_file());
@@ -2600,9 +2600,7 @@ mod tests {
 
         add_and_confirm(&handle, vec![test_torrent.clone()]);
         let again = wait_until(&handle, Duration::from_secs(30), |s| {
-            s.torrents
-                .iter()
-                .any(|t| is_finished(&t.status))
+            s.torrents.iter().any(|t| is_finished(&t.status))
         });
         let second_folder = leech_downloads.join("Тестовая раздача (2)");
         assert_eq!(again.torrents[0].output_folder, second_folder);
@@ -3015,10 +3013,7 @@ mod tests {
             Arc::new(|| {}),
         );
         let restored = wait_until(&handle, Duration::from_secs(30), |s| {
-            s.load == LoadState::Ready
-                && s.torrents
-                    .iter()
-                    .any(|t| is_finished(&t.status))
+            s.load == LoadState::Ready && s.torrents.iter().any(|t| is_finished(&t.status))
         });
         assert_eq!(restored.torrents.len(), 1);
         assert_eq!(std::fs::read(personal.join("keep.bin")).unwrap(), keep);
@@ -3176,27 +3171,15 @@ mod tests {
         let two_active = [c(true, true, 5), c(true, true, 2), c(true, false, 1)];
         assert_eq!(
             plan_queue(1, &two_active),
-            vec![
-                QueueAction::Pause,
-                QueueAction::None,
-                QueueAction::None
-            ]
+            vec![QueueAction::Pause, QueueAction::None, QueueAction::None]
         );
         assert_eq!(
             plan_queue(2, &two_active),
-            vec![
-                QueueAction::None,
-                QueueAction::None,
-                QueueAction::None
-            ]
+            vec![QueueAction::None, QueueAction::None, QueueAction::None]
         );
         assert_eq!(
             plan_queue(3, &two_active),
-            vec![
-                QueueAction::None,
-                QueueAction::None,
-                QueueAction::Resume
-            ]
+            vec![QueueAction::None, QueueAction::None, QueueAction::Resume]
         );
     }
 
@@ -3258,7 +3241,10 @@ mod tests {
         while !handle.stats().finished && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(handle.stats().finished, "test seeder did not finish checking");
+        assert!(
+            handle.stats().finished,
+            "test seeder did not finish checking"
+        );
         let addr = session.listen_addr().expect("seeder listen addr");
         peers.lock().unwrap().push(addr);
         (bytes, info_hash, session)
@@ -3338,8 +3324,12 @@ mod tests {
             .unwrap();
         assert_eq!(row_b.name, "Queue B");
         assert_eq!(row_a.name, "Queue A");
-        assert!(queued.torrents.iter().all(|t| t.info_hash != hash_b
-            || t.name == "Queue B"));
+        assert!(
+            queued
+                .torrents
+                .iter()
+                .all(|t| t.info_hash != hash_b || t.name == "Queue B")
+        );
         let state = load_state(&data);
         assert_eq!(state.torrents.len(), 2);
         assert!(state.torrents.iter().all(|record| !record.paused));
@@ -3436,8 +3426,7 @@ mod tests {
             s.load == LoadState::Ready
         });
         handle.send(EngineCommand::AddMagnet(
-            "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&dn=No%20Peers"
-                .to_owned(),
+            "magnet:?xt=urn:btih:0000000000000000000000000000000000000001&dn=No%20Peers".to_owned(),
         ));
         wait_until(&handle, Duration::from_secs(10), |s| {
             s.pending_magnet.as_deref() == Some("No Peers")
@@ -3507,7 +3496,7 @@ mod tests {
         };
         let opts = session_options(Path::new("."), &tuning, &speed, &network, 51413);
         let listen = opts.listen.expect("listen options");
-        assert_eq!(listen.enable_upnp_port_forwarding, false);
+        assert!(!listen.enable_upnp_port_forwarding);
         assert_eq!(listen.listen_addr.port(), 51413);
         let connect = opts.connect.expect("connect options");
         assert_eq!(

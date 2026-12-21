@@ -13,6 +13,9 @@ jobs:
     name: Build and publish Windows installer
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      RUSTLOAD_SIGN_PFX_BASE64: ${{ secrets.RUSTLOAD_SIGN_PFX_BASE64 }}
+      RUSTLOAD_SIGN_PFX_PASSWORD: ${{ secrets.RUSTLOAD_SIGN_PFX_PASSWORD }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,11 +37,24 @@ jobs:
       - name: Tests
         run: cargo test --all-targets
 
+      - name: Prepare code signing certificate
+        if: ${{ env.RUSTLOAD_SIGN_PFX_BASE64 != '' }}
+        shell: powershell
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx'
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:RUSTLOAD_SIGN_PFX_BASE64))
+          "RUSTLOAD_SIGN_PFX=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build installer
         shell: powershell
         env:
           RUSTLOAD_UPDATE_REPO: ${{ github.repository }}
         run: powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+
+      - name: Remove temporary signing certificate
+        if: ${{ always() && env.RUSTLOAD_SIGN_PFX_BASE64 != '' }}
+        shell: powershell
+        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'rustload-sign.pfx') -Force -ErrorAction SilentlyContinue
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

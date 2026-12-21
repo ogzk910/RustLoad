@@ -54,11 +54,7 @@ pub fn magnet_display_label(uri: &str) -> String {
     let Some(magnet) = Magnet::parse(uri).ok() else {
         return uri.to_owned();
     };
-    if let Some(name) = magnet
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-    {
+    if let Some(name) = magnet.name.clone().filter(|name| !name.trim().is_empty()) {
         return name;
     }
     match magnet.as_id20() {

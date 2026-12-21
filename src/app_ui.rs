@@ -1917,12 +1917,7 @@ fn row_meta(view: &TorrentView, pal: &Palette, lang: Language) -> (String, Color
             }
         }
         TorrentStatus::Queued => (
-            pick(
-                lang,
-                "Ждёт своей очереди",
-                "Waiting for a free slot",
-            )
-            .to_owned(),
+            pick(lang, "Ждёт своей очереди", "Waiting for a free slot").to_owned(),
             pal.text_muted,
         ),
         TorrentStatus::Paused => (
@@ -1943,11 +1938,7 @@ fn row_status_visual(view: &TorrentView, pal: &Palette) -> (Icon, Color32, Color
         ),
         TorrentStatus::Connecting => (Icon::Download, pal.text_muted, alpha(pal.text_muted, 18)),
         TorrentStatus::Seeding => (Icon::Upload, pal.success, alpha(pal.success, 28)),
-        TorrentStatus::Queued => (
-            Icon::Download,
-            pal.text_muted,
-            alpha(pal.text_muted, 18),
-        ),
+        TorrentStatus::Queued => (Icon::Download, pal.text_muted, alpha(pal.text_muted, 18)),
         TorrentStatus::Paused => (
             Icon::Pause,
             pal.text_secondary,
@@ -5029,7 +5020,10 @@ mod tests {
         };
         let mut h = harness(state, (1000.0, 1320.0));
         h.run();
-        h.query_all_by_label("Обновить").last().unwrap().scroll_to_me();
+        h.query_all_by_label("Обновить")
+            .last()
+            .unwrap()
+            .scroll_to_me();
         h.run();
         h.query_all_by_label("Обновить").last().unwrap().click();
         h.run();
@@ -5184,12 +5178,26 @@ mod tests {
         let mut h = harness(UiState::new(snapshot, ThemeMode::Light), (1000.0, 680.0));
         h.run();
         h.get_by_label("Open .torrent");
+        h.get_by_label("Paste magnet");
         h.get_by_label("Settings");
         h.get_by_label("Save to: Downloads\\RustLoad");
         assert_eq!(h.query_all_by_label("24.8").count(), 2);
         assert_eq!(h.query_all_by_label("MB/s").count(), 2);
         h.get_by_label("Support the author");
         h.get_by_label("1 download");
+
+        let mut extra = base_snapshot(vec![seeding_row(), queued_row()]);
+        extra.lang = Language::English;
+        extra.tuning_line = "Auto mode · 8 threads · up to 128 peers".to_owned();
+        let mut h = harness(UiState::new(extra, ThemeMode::Dark), (1000.0, 700.0));
+        h.run();
+        let seed_meta = format!(
+            "Seeding · ratio 1.25 · uploaded {}",
+            format_bytes_lang(seeding_row().uploaded_bytes, Language::English)
+        );
+        h.get_by_label(&seed_meta);
+        h.get_by_label("Queued");
+        h.get_by_label("Waiting for a free slot");
     }
 
     fn pending_single() -> PendingAddView {
@@ -5369,6 +5377,7 @@ mod tests {
 
     #[test]
     fn snapshots() {
+        crate::test_support::suppress_test_crash_dumps();
         let _gpu = crate::SNAPSHOT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

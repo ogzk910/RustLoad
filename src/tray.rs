@@ -974,12 +974,7 @@ mod imp {
             let completed = initial
                 .torrents
                 .iter()
-                .map(|view| {
-                    (
-                        view.info_hash.clone(),
-                        is_finished_status(&view.status),
-                    )
-                })
+                .map(|view| (view.info_hash.clone(), is_finished_status(&view.status)))
                 .collect();
             let shared = Arc::new(TrayShared {
                 ctx,
