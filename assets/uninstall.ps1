@@ -85,6 +85,25 @@ if (Test-Path -LiteralPath $appPathsKey) {
     Remove-Item -LiteralPath $appPathsKey -Recurse -Force
 }
 
+if ($env:RUSTLOAD_TEST_SKIP_FIREWALL -ne '1') {
+    try {
+        $cleanupScript = @'
+$ErrorActionPreference = 'SilentlyContinue'
+Get-NetFirewallApplicationFilter | Where-Object { $_.Program -and ($_.Program -match '(?i)\\rustload\.exe$') } | ForEach-Object {
+    Get-NetFirewallRule -Name $_.InstanceID -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+'@
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isAdmin) {
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cleanupScript 2>$null | Out-Null
+        } else {
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanupScript))
+            Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue
+        }
+    } catch {
+    }
+}
+
 foreach ($name in @('rustload.exe', 'rustload.exe.new', 'uninstall.ps1')) {
     $owned = Join-Path $installDir $name
     if (Test-Path -LiteralPath $owned) {

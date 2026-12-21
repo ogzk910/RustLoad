@@ -9,6 +9,7 @@ use crate::app_ui::{
     ButtonKind, blend, button_width, text_button, text_node, wrapped_height, wrapped_node,
 };
 use crate::chrome::{self, TITLEBAR_H, TitleBarOptions};
+use crate::i18n::{Language, pick};
 use crate::icons::{self, Icon};
 use crate::install::InstallStep;
 use crate::rail::{self, RailStyle};
@@ -30,6 +31,7 @@ pub enum SetupStage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetupState {
+    pub lang: Language,
     pub stage: SetupStage,
     pub install_dir: PathBuf,
     pub installed_version: Option<String>,
@@ -51,12 +53,14 @@ pub enum SetupAction {
     Close,
 }
 
-fn step_label(step: InstallStep) -> &'static str {
+fn step_label(step: InstallStep, lang: Language) -> &'static str {
     match step {
-        InstallStep::Files => "Копируем файлы",
-        InstallStep::Shortcut => "Создаём ярлык",
-        InstallStep::Association => "Настраиваем .torrent",
-        InstallStep::UninstallEntry => "Завершаем",
+        InstallStep::Files => pick(lang, "Копируем файлы", "Copying files"),
+        InstallStep::Shortcut => pick(lang, "Создаём ярлык", "Creating shortcuts"),
+        InstallStep::Association => {
+            pick(lang, "Настраиваем ссылки", "Registering link handlers")
+        }
+        InstallStep::UninstallEntry => pick(lang, "Завершаем", "Finishing"),
     }
 }
 
@@ -139,8 +143,14 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
         state.installed_theme = Some(state.theme);
     }
     let pal = theme::palette(state.theme);
+    let lang = state.lang;
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, pal.bg);
+    let close_label = pick(lang, "Закрыть", "Close");
+    let retry_label = pick(lang, "Повторить", "Retry");
+    let install_label = pick(lang, "Установить", "Install");
+    let edit_label = pick(lang, "Изменить", "Change");
+    let remove_label = pick(lang, "Удалить RustLoad", "Uninstall RustLoad");
 
     let chrome_events = chrome::draw_title_bar(
         ui,
@@ -151,7 +161,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             window_controls: false,
             theme_toggle: Some(state.theme),
             mode: state.theme,
-            lang: crate::i18n::Language::Russian,
+            lang,
         },
     );
     if chrome_events.theme_clicked {
@@ -172,7 +182,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "Установка",
+                pick(lang, "Установка", "Installation"),
                 theme::font(FontWeight::SemiBold, 28.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -184,7 +194,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 sub_rect,
-                "Открывает .torrent и сразу начинает загрузку",
+                pick(
+                    lang,
+                    "Открывает .torrent и magnet-ссылки и сразу начинает загрузку",
+                    "Opens .torrent and magnet links and starts downloading right away",
+                ),
                 theme::font(FontWeight::Regular, 14.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
@@ -198,7 +212,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 label_rect,
-                "Папка установки",
+                pick(lang, "Папка установки", "Installation folder"),
                 theme::font(FontWeight::Mono, 12.0),
                 pal.text_muted,
                 Align2::LEFT_CENTER,
@@ -207,7 +221,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             );
 
             let field_top = label_top + 16.0 + 10.0;
-            let edit_w = button_width(ui, "Изменить", ButtonKind::Secondary);
+            let edit_w = button_width(ui, edit_label, ButtonKind::Secondary);
             let edit_rect =
                 Rect::from_min_size(pos2(right - edit_w, field_top), vec2(edit_w, 44.0));
             let field_rect = Rect::from_min_max(
@@ -233,23 +247,31 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 Some(path_rect.width()),
                 Some(&path_text),
             );
-            if text_button(ui, edit_rect, "Изменить", ButtonKind::Secondary, &pal) {
+            if text_button(ui, edit_rect, edit_label, ButtonKind::Secondary, &pal) {
                 actions.push(SetupAction::PickFolder);
             }
 
             let mut checkbox_top = field_top + 44.0 + 20.0;
             let checkbox_w = right - left;
             let options: [(&mut bool, &str); 4] = [
-                (&mut state.associate, "Открывать .torrent в RustLoad"),
+                (&mut state.associate, pick(
+                    lang,
+                    "Открывать .torrent и magnet в RustLoad",
+                    "Open .torrent and magnet links in RustLoad",
+                ),),
                 (
                     &mut state.desktop_shortcut,
-                    "Создать ярлык на Рабочем столе",
+                    pick(lang, "Создать ярлык на Рабочем столе", "Create a desktop shortcut"),
                 ),
                 (
                     &mut state.start_menu_shortcut,
-                    "Добавить ярлык в меню «Пуск»",
+                    pick(lang, "Добавить ярлык в меню «Пуск»", "Add a Start menu shortcut"),
                 ),
-                (&mut state.launch, "Открыть RustLoad сразу после установки"),
+                (&mut state.launch, pick(
+                    lang,
+                    "Открыть RustLoad сразу после установки",
+                    "Launch RustLoad after installation",
+                ),),
             ];
             for (checked, label) in options {
                 let checkbox_rect =
@@ -258,15 +280,15 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 checkbox_top += 36.0;
             }
 
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Quiet);
+            let close_w = button_width(ui, close_label, ButtonKind::Quiet);
             let close_rect = Rect::from_min_size(pos2(left, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Quiet, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Quiet, &pal) {
                 actions.push(SetupAction::Close);
             }
-            let install_w = button_width(ui, "Установить", ButtonKind::Primary);
+            let install_w = button_width(ui, install_label, ButtonKind::Primary);
             let install_rect =
                 Rect::from_min_size(pos2(right - install_w, button_y), vec2(install_w, 44.0));
-            if text_button(ui, install_rect, "Установить", ButtonKind::Primary, &pal) {
+            if text_button(ui, install_rect, install_label, ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::StartInstall);
             }
 
@@ -277,7 +299,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 hint_rect,
-                "Без прав администратора · Установка только для текущего пользователя",
+                pick(
+                    lang,
+                    "Без прав администратора · Установка только для текущего пользователя",
+                    "No administrator rights · Installs for the current user only",
+                ),
                 theme::font(FontWeight::Mono, 12.0),
                 pal.text_muted,
                 Align2::LEFT_CENTER,
@@ -292,7 +318,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "Установка RustLoad",
+                pick(lang, "Установка RustLoad", "Installing RustLoad"),
                 theme::font(FontWeight::SemiBold, 28.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -304,7 +330,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 step_rect,
-                step_label(*step),
+                step_label(*step, lang),
                 theme::font(FontWeight::Regular, 14.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
@@ -355,7 +381,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "RustLoad установлен",
+                pick(lang, "RustLoad установлен", "RustLoad is installed"),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -387,10 +413,10 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 );
             }
 
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Primary);
+            let close_w = button_width(ui, close_label, ButtonKind::Primary);
             let close_rect =
                 Rect::from_min_size(pos2(right - close_w, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Primary, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::Close);
             }
         }
@@ -409,7 +435,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "Установка не завершена",
+                pick(lang, "Установка не завершена", "Installation not completed"),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -430,15 +456,15 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             );
             let _ = msg_h;
 
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Quiet);
+            let close_w = button_width(ui, close_label, ButtonKind::Quiet);
             let close_rect = Rect::from_min_size(pos2(left, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Quiet, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Quiet, &pal) {
                 actions.push(SetupAction::Close);
             }
-            let retry_w = button_width(ui, "Повторить", ButtonKind::Primary);
+            let retry_w = button_width(ui, retry_label, ButtonKind::Primary);
             let retry_rect =
                 Rect::from_min_size(pos2(right - retry_w, button_y), vec2(retry_w, 44.0));
-            if text_button(ui, retry_rect, "Повторить", ButtonKind::Primary, &pal) {
+            if text_button(ui, retry_rect, retry_label, ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::StartInstall);
             }
         }
@@ -450,7 +476,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "RustLoad уже установлен",
+                pick(lang, "RustLoad уже установлен", "RustLoad is already installed"),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -472,7 +498,10 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             );
             if let Some(version) = &state.installed_version {
                 info_y += 24.0;
-                let version_text = format!("Версия {version}");
+                let version_text = match lang {
+                    Language::Russian => format!("Версия {version}"),
+                    Language::English => format!("Version {version}"),
+                };
                 let version_rect =
                     Rect::from_min_max(pos2(left, info_y), pos2(right, info_y + 22.0));
                 text_node(
@@ -486,7 +515,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                     None,
                 );
             }
-            let body = "Удалить приложение, ярлыки и ассоциацию .torrent? Загрузки и данные в папке RustLoad останутся на месте.";
+            let body = pick(
+                lang,
+                "Удалить приложение, ярлыки и ассоциацию .torrent и magnet? Загрузки и данные в папке RustLoad останутся на месте.",
+                "Remove the app, shortcuts, .torrent and magnet associations? Downloads and data in the RustLoad folder will stay.",
+            );
             wrapped_node(
                 ui,
                 pos2(left, info_y + 40.0),
@@ -497,18 +530,18 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 false,
             );
 
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Quiet);
+            let close_w = button_width(ui, close_label, ButtonKind::Quiet);
             let close_rect = Rect::from_min_size(pos2(left, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Quiet, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Quiet, &pal) {
                 actions.push(SetupAction::Close);
             }
-            let remove_w = button_width(ui, "Удалить RustLoad", ButtonKind::Danger);
+            let remove_w = button_width(ui, remove_label, ButtonKind::Danger);
             let remove_rect =
                 Rect::from_min_size(pos2(right - remove_w, button_y), vec2(remove_w, 44.0));
             if text_button(
                 ui,
                 remove_rect,
-                "Удалить RustLoad",
+                remove_label,
                 ButtonKind::Danger,
                 &pal,
             ) {
@@ -521,7 +554,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "Удаление RustLoad",
+                pick(lang, "Удаление RustLoad", "Uninstalling RustLoad"),
                 theme::font(FontWeight::SemiBold, 28.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -533,7 +566,11 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 text_rect,
-                "Убираем файлы, ярлыки и запись об установке",
+                pick(
+                    lang,
+                    "Убираем файлы, ярлыки и запись об установке",
+                    "Removing files, shortcuts and the uninstall entry",
+                ),
                 theme::font(FontWeight::Regular, 14.0),
                 pal.text_secondary,
                 Align2::LEFT_CENTER,
@@ -554,7 +591,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "RustLoad удалён",
+                pick(lang, "RustLoad удалён", "RustLoad removed"),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -565,15 +602,19 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 ui,
                 pos2(left, top + 60.0),
                 right - left,
-                "Файлы программы, ярлыки и ассоциация .torrent удалены. Загрузки и данные сохранены.",
+                pick(
+                    lang,
+                    "Файлы программы, ярлыки и ассоциация .torrent и magnet удалены. Загрузки и данные сохранены.",
+                    "App files, shortcuts and .torrent and magnet associations were removed. Downloads and data were kept.",
+                ),
                 theme::font(FontWeight::Regular, 14.0),
                 pal.text_secondary,
                 false,
             );
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Primary);
+            let close_w = button_width(ui, close_label, ButtonKind::Primary);
             let close_rect =
                 Rect::from_min_size(pos2(right - close_w, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Primary, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::Close);
             }
         }
@@ -592,7 +633,7 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
             text_node(
                 ui,
                 title_rect,
-                "Удаление не завершено",
+                pick(lang, "Удаление не завершено", "Uninstallation not completed"),
                 theme::font(FontWeight::SemiBold, 24.0),
                 pal.text,
                 Align2::LEFT_CENTER,
@@ -608,15 +649,15 @@ pub fn draw_setup(ui: &mut Ui, state: &mut SetupState) -> Vec<SetupAction> {
                 pal.text_secondary,
                 false,
             );
-            let close_w = button_width(ui, "Закрыть", ButtonKind::Quiet);
+            let close_w = button_width(ui, close_label, ButtonKind::Quiet);
             let close_rect = Rect::from_min_size(pos2(left, button_y), vec2(close_w, 44.0));
-            if text_button(ui, close_rect, "Закрыть", ButtonKind::Quiet, &pal) {
+            if text_button(ui, close_rect, close_label, ButtonKind::Quiet, &pal) {
                 actions.push(SetupAction::Close);
             }
-            let retry_w = button_width(ui, "Повторить", ButtonKind::Primary);
+            let retry_w = button_width(ui, retry_label, ButtonKind::Primary);
             let retry_rect =
                 Rect::from_min_size(pos2(right - retry_w, button_y), vec2(retry_w, 44.0));
-            if text_button(ui, retry_rect, "Повторить", ButtonKind::Primary, &pal) {
+            if text_button(ui, retry_rect, retry_label, ButtonKind::Primary, &pal) {
                 actions.push(SetupAction::StartUninstall);
             }
         }
@@ -641,6 +682,7 @@ mod tests {
 
     fn choose_state() -> SetupState {
         SetupState {
+            lang: Language::Russian,
             stage: SetupStage::Choose,
             install_dir: PathBuf::from(r"C:\Users\Maxim\AppData\Local\Programs\RustLoad"),
             installed_version: None,
@@ -684,10 +726,10 @@ mod tests {
         h.run();
         h.get_by_label("RustLoad");
         h.get_by_label("Установка");
-        h.get_by_label("Открывает .torrent и сразу начинает загрузку");
+        h.get_by_label("Открывает .torrent и magnet-ссылки и сразу начинает загрузку");
         h.get_by_label("Папка установки");
         h.get_by_label(r"C:\Users\Maxim\AppData\Local\Programs\RustLoad");
-        h.get_by_label("Открывать .torrent в RustLoad");
+        h.get_by_label("Открывать .torrent и magnet в RustLoad");
         h.get_by_label("Создать ярлык на Рабочем столе");
         h.get_by_label("Добавить ярлык в меню «Пуск»");
         h.get_by_label("Открыть RustLoad сразу после установки");
@@ -706,7 +748,7 @@ mod tests {
         assert_eq!(take_actions(&mut h), vec![SetupAction::StartInstall]);
 
         for (label, check) in [
-            ("Открывать .torrent в RustLoad", 0),
+            ("Открывать .torrent и magnet в RustLoad", 0),
             ("Создать ярлык на Рабочем столе", 1),
             ("Добавить ярлык в меню «Пуск»", 2),
             ("Открыть RustLoad сразу после установки", 3),
@@ -747,7 +789,7 @@ mod tests {
     fn keyboard_toggles_checkbox_and_activates_button() {
         let mut h = harness(choose_state());
         h.run();
-        h.get_by_label("Открывать .torrent в RustLoad").focus();
+        h.get_by_label("Открывать .torrent и magnet в RustLoad").focus();
         h.run();
         h.key_press(egui::Key::Space);
         h.run();
@@ -765,7 +807,7 @@ mod tests {
         let steps = [
             (InstallStep::Files, "Копируем файлы"),
             (InstallStep::Shortcut, "Создаём ярлык"),
-            (InstallStep::Association, "Настраиваем .torrent"),
+            (InstallStep::Association, "Настраиваем ссылки"),
             (InstallStep::UninstallEntry, "Завершаем"),
         ];
         for (step, label) in steps {
@@ -875,6 +917,60 @@ mod tests {
         h.get_by_label("Повторить").click();
         h.run();
         assert_eq!(take_actions(&mut h), vec![SetupAction::StartInstall]);
+    }
+
+    #[test]
+    fn english_setup_screens_use_english_text() {
+        let mut state = choose_state();
+        state.lang = Language::English;
+        let mut h = harness(state);
+        h.run();
+        h.get_by_label("Installation");
+        h.get_by_label("Open .torrent and magnet links in RustLoad");
+        h.get_by_label("Installation folder");
+        h.get_by_label("Change");
+        h.get_by_label("Create a desktop shortcut");
+        h.get_by_label("Add a Start menu shortcut");
+        h.get_by_label("Launch RustLoad after installation");
+        h.get_by_label("No administrator rights · Installs for the current user only");
+        assert!(h.query_by_label("Установка").is_none());
+        assert!(h.query_by_label("Установить").is_none());
+
+        for (step, label) in [
+            (InstallStep::Files, "Copying files"),
+            (InstallStep::Shortcut, "Creating shortcuts"),
+            (InstallStep::Association, "Registering link handlers"),
+            (InstallStep::UninstallEntry, "Finishing"),
+        ] {
+            let mut state = choose_state();
+            state.lang = Language::English;
+            state.stage = SetupStage::Installing {
+                fraction: 0.5,
+                step,
+            };
+            let mut h = harness(state);
+            h.run();
+            h.get_by_label("Installing RustLoad");
+            h.get_by_label(label);
+        }
+
+        let mut state = choose_state();
+        state.lang = Language::English;
+        state.stage = SetupStage::Installed;
+        state.installed_version = Some("0.1.0".to_owned());
+        let mut h = harness(state);
+        h.run();
+        h.get_by_label("RustLoad is already installed");
+        h.get_by_label("Version 0.1.0");
+        h.get_by_label("Uninstall RustLoad");
+
+        let mut state = choose_state();
+        state.lang = Language::English;
+        state.stage = SetupStage::Uninstalled;
+        let mut h = harness(state);
+        h.run();
+        h.get_by_label("RustLoad removed");
+        h.get_by_label("Close");
     }
 
     #[test]

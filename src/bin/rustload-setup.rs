@@ -15,6 +15,7 @@ use rustload::install::{
     default_install_dir, detect_installed, install_app, run_uninstall_script, uninstall_survey_url,
     update_installed_app, wait_for_process_exit,
 };
+use rustload::i18n::{Language, pick, system_language};
 use rustload::payload::{pack_files, read_embedded_payload};
 use rustload::setup_ui::{SetupAction, SetupStage, SetupState, draw_setup};
 use rustload::store::system_theme;
@@ -58,7 +59,28 @@ fn main() -> ExitCode {
     }
 }
 
-const PAYLOAD_ERROR: &str = "Повреждён установочный файл. Скачайте RustLoad-Setup.exe заново";
+fn payload_error(lang: Language) -> String {
+    pick(
+        lang,
+        "Повреждён установочный файл. Скачайте RustLoad-Setup.exe заново",
+        "The installer file is damaged. Download RustLoad-Setup.exe again",
+    )
+    .to_owned()
+}
+
+fn setup_language() -> Language {
+    let saved = std::env::var_os("LOCALAPPDATA")
+        .map(|local| Path::new(&local).join("RustLoad").join("config.json"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("language")?.as_str().map(str::to_owned))
+        .and_then(|value| match value.as_str() {
+            "russian" => Some(Language::Russian),
+            "english" => Some(Language::English),
+            _ => None,
+        });
+    saved.unwrap_or_else(system_language)
+}
 
 fn log_update(line: &str) {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
@@ -166,15 +188,30 @@ fn first_line(text: &str, fallback: &str) -> String {
 
 const ERROR_VIRUS_INFECTED: i32 = 225;
 
-fn launch_error(err: &std::io::Error) -> String {
+fn launch_error(err: &std::io::Error, lang: Language) -> String {
     if err.raw_os_error() == Some(ERROR_VIRUS_INFECTED) {
-        "Антивирус заблокировал запуск RustLoad (ошибка 225). Разрешите rustload.exe в Защитнике Windows или добавьте папку установки в исключения и нажмите «Повторить»".to_owned()
+        pick(
+            lang,
+            "Антивирус заблокировал запуск RustLoad (ошибка 225). Разрешите rustload.exe в Защитнике Windows или добавьте папку установки в исключения и нажмите «Повторить»",
+            "Antivirus blocked RustLoad (error 225). Allow rustload.exe in Windows Security or exclude the installation folder, then click Retry",
+        )
+        .to_owned()
     } else {
-        format!("Не удалось запустить RustLoad: {err}")
+        match lang {
+            Language::Russian => format!("Не удалось запустить RustLoad: {err}"),
+            Language::English => format!("Could not launch RustLoad: {err}"),
+        }
     }
 }
 
-const LAUNCH_EXE_MISSING: &str = "Файл rustload.exe не найден после установки. Возможно, его удалил антивирус. Разрешите файл в Защитнике Windows и нажмите «Повторить»";
+fn launch_exe_missing(lang: Language) -> String {
+    pick(
+        lang,
+        "Файл rustload.exe не найден после установки. Возможно, его удалил антивирус. Разрешите файл в Защитнике Windows и нажмите «Повторить»",
+        "rustload.exe is missing after installation. Antivirus may have removed it. Allow the file in Windows Security and click Retry",
+    )
+    .to_owned()
+}
 
 struct SetupApp {
     state: SetupState,
@@ -202,8 +239,9 @@ impl SetupApp {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        let lang = self.state.lang;
         let Some(payload) = self.payload.clone() else {
-            self.state.stage = SetupStage::Failed(PAYLOAD_ERROR.to_owned());
+            self.state.stage = SetupStage::Failed(payload_error(lang));
             return;
         };
         self.state.stage = SetupStage::Installing {
@@ -228,6 +266,7 @@ impl SetupApp {
                     associate,
                     desktop_shortcut,
                     start_menu_shortcut,
+                    language: lang,
                 };
                 let layout = InstallLayout::system(&request.install_dir);
                 let result = install_app(&payload, &request, &layout, &mut |fraction, step| {
@@ -238,7 +277,11 @@ impl SetupApp {
                     Ok(()) => InstallEvent::Done,
                     Err(err) => InstallEvent::Failed(first_line(
                         &format!("{err:#}"),
-                        "Не удалось установить RustLoad",
+                        pick(
+                            lang,
+                            "Не удалось установить RustLoad",
+                            "Could not install RustLoad",
+                        ),
                     )),
                 };
                 let _ = tx.send(event);
@@ -247,8 +290,10 @@ impl SetupApp {
         match handle {
             Ok(handle) => self.worker = Some(handle),
             Err(err) => {
-                self.state.stage =
-                    SetupStage::Failed(format!("Не удалось запустить установку: {err}"));
+                self.state.stage = SetupStage::Failed(match self.state.lang {
+                    Language::Russian => format!("Не удалось запустить установку: {err}"),
+                    Language::English => format!("Could not start the installation: {err}"),
+                });
             }
         }
     }
@@ -261,15 +306,20 @@ impl SetupApp {
         let (tx, rx) = mpsc::channel();
         self.events_rx = Some(rx);
         let install_dir = self.state.install_dir.clone();
+        let lang = self.state.lang;
         let ctx_done = ctx.clone();
         let handle = thread::Builder::new()
             .name("rustload-uninstall".to_owned())
             .spawn(move || {
-                let event = match run_uninstall_script(&install_dir) {
+                let event = match run_uninstall_script(&install_dir, lang) {
                     Ok(()) => InstallEvent::Uninstalled,
                     Err(err) => InstallEvent::UninstallFailed(first_line(
                         &format!("{err:#}"),
-                        "Не удалось удалить RustLoad. Закройте приложение и повторите",
+                        pick(
+                            lang,
+                            "Не удалось удалить RustLoad. Закройте приложение и повторите",
+                            "Could not uninstall RustLoad. Close the app and try again",
+                        ),
                     )),
                 };
                 let _ = tx.send(event);
@@ -278,8 +328,10 @@ impl SetupApp {
         match handle {
             Ok(handle) => self.worker = Some(handle),
             Err(err) => {
-                self.state.stage =
-                    SetupStage::UninstallFailed(format!("Не удалось запустить удаление: {err}"));
+                self.state.stage = SetupStage::UninstallFailed(match self.state.lang {
+                    Language::Russian => format!("Не удалось запустить удаление: {err}"),
+                    Language::English => format!("Could not start the uninstallation: {err}"),
+                });
             }
         }
     }
@@ -297,9 +349,15 @@ impl SetupApp {
                         if self.state.associate
                             && let Some(progid) = association_user_choice_conflict()
                         {
-                            self.state.association_notice = Some(format!(
-                                "Windows сохраняет другой обработчик .torrent ({progid}). Чтобы открывать торренты в RustLoad, выберите его в «Открыть с помощью» → «Выбрать другое приложение»."
-                            ));
+                            let lang = self.state.lang;
+                            self.state.association_notice = Some(match lang {
+                                Language::Russian => format!(
+                                    "Windows сохраняет другой обработчик .torrent ({progid}). Чтобы открывать торренты в RustLoad, выберите его в «Открыть с помощью» → «Выбрать другое приложение»."
+                                ),
+                                Language::English => format!(
+                                    "Windows keeps another .torrent handler ({progid}). To open torrents in RustLoad, choose it in Open with → Choose another app."
+                                ),
+                            });
                         }
                         finished = true;
                     }
@@ -333,7 +391,7 @@ impl SetupApp {
             let exe = self.state.install_dir.join("rustload.exe");
             if !exe.is_file() {
                 self.state.launch = true;
-                self.state.stage = SetupStage::Failed(LAUNCH_EXE_MISSING.to_owned());
+                self.state.stage = SetupStage::Failed(launch_exe_missing(self.state.lang));
             } else {
                 self.state.launch = false;
                 match Command::new(&exe).spawn() {
@@ -342,7 +400,8 @@ impl SetupApp {
                     }
                     Err(err) => {
                         self.state.launch = true;
-                        self.state.stage = SetupStage::Failed(launch_error(&err));
+                        self.state.stage =
+                            SetupStage::Failed(launch_error(&err, self.state.lang));
                     }
                 }
             }
@@ -393,6 +452,7 @@ impl eframe::App for SetupApp {
 
 fn run_gui() -> Result<()> {
     let exe = std::env::current_exe()?;
+    let lang = setup_language();
     let payload = read_embedded_payload(&exe).ok().map(Arc::new);
     let has_payload = payload.is_some();
     let default_dir = default_install_dir();
@@ -408,12 +468,13 @@ fn run_gui() -> Result<()> {
             (SetupStage::Choose, default_dir, None)
         } else {
             (
-                SetupStage::Failed(PAYLOAD_ERROR.to_owned()),
+                SetupStage::Failed(payload_error(lang)),
                 default_dir,
                 None,
             )
         };
     let initial = SetupState {
+        lang,
         stage,
         install_dir,
         installed_version,
@@ -430,9 +491,10 @@ fn run_gui() -> Result<()> {
         width: 256,
         height: 256,
     };
+    let title = pick(lang, "Установка RustLoad", "RustLoad Setup");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Установка RustLoad")
+            .with_title(title)
             .with_inner_size([720.0, 520.0])
             .with_resizable(false)
             .with_decorations(false)
@@ -440,7 +502,7 @@ fn run_gui() -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Установка RustLoad",
+        title,
         options,
         Box::new(move |cc| Ok(Box::new(SetupApp::new(cc, initial, payload)))),
     )
@@ -455,14 +517,22 @@ mod tests {
     #[test]
     fn launch_error_explains_antivirus_block() {
         let blocked = std::io::Error::from_raw_os_error(ERROR_VIRUS_INFECTED);
-        let text = launch_error(&blocked);
+        let text = launch_error(&blocked, Language::Russian);
         assert!(text.contains("Антивирус"), "{text}");
         assert!(text.contains("225"), "{text}");
         assert!(text.contains("Повторить"), "{text}");
+        let english = launch_error(&blocked, Language::English);
+        assert!(english.contains("Antivirus"), "{english}");
+        assert!(english.contains("225"), "{english}");
+        assert!(english.contains("Retry"), "{english}");
 
-        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "нет файла");
-        let text = launch_error(&other);
+        let other = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        let text = launch_error(&other, Language::Russian);
         assert!(text.contains("Не удалось запустить RustLoad"), "{text}");
-        assert!(text.contains("нет файла"), "{text}");
+        assert!(text.contains("missing"), "{text}");
+        let english = launch_error(&other, Language::English);
+        assert!(english.contains("Could not launch RustLoad"), "{english}");
+        assert!(launch_exe_missing(Language::English).contains("missing"));
+        assert!(launch_exe_missing(Language::Russian).contains("не найден"));
     }
 }

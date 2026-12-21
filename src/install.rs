@@ -10,11 +10,25 @@ use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNo
 use winreg::enums::{HKEY_CURRENT_USER, RegType};
 use winreg::{RegKey, RegValue};
 
+use crate::i18n::{Language, pick};
 use crate::paths::validate_writable_dir;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const UNINSTALL_SCRIPT: &str = include_str!("../assets/uninstall.ps1");
-const BUSY_EXE: &str = "RustLoad запущен. Закройте его и нажмите «Повторить»";
+fn busy_exe(lang: Language) -> &'static str {
+    pick(
+        lang,
+        "RustLoad запущен. Закройте его и нажмите «Повторить»",
+        "RustLoad is running. Close it and click Retry",
+    )
+}
+
+fn choose(lang: Language, ru: String, en: String) -> String {
+    match lang {
+        Language::Russian => ru,
+        Language::English => en,
+    }
+}
 
 /// Google Form opened after the uninstaller finishes. Paste the short link here
 /// once the survey questions are ready; an empty value disables opening it.
@@ -36,6 +50,7 @@ pub struct InstallRequest {
     pub associate: bool,
     pub desktop_shortcut: bool,
     pub start_menu_shortcut: bool,
+    pub language: Language,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,10 +170,15 @@ pub fn default_install_dir() -> PathBuf {
     }
 }
 
-fn create_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<()> {
+fn create_shortcut(shortcut_path: &Path, target_exe: &Path, lang: Language) -> Result<()> {
     if let Some(parent) = shortcut_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("не удалось создать {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| {
+            choose(
+                lang,
+                format!("не удалось создать {}", parent.display()),
+                format!("could not create {}", parent.display()),
+            )
+        })?;
     }
     let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:RUSTLOAD_LNK_PATH); $s.TargetPath=$env:RUSTLOAD_LNK_TARGET; $s.WorkingDirectory=Split-Path -Path $env:RUSTLOAD_LNK_TARGET; $s.Description='RustLoad'; $s.IconLocation=\"$env:RUSTLOAD_LNK_TARGET,0\"; $s.Save()";
     let status = Command::new("powershell.exe")
@@ -178,12 +198,26 @@ fn create_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<()> {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .context("не удалось запустить PowerShell для создания ярлыка")?;
+        .context(pick(
+            lang,
+            "не удалось запустить PowerShell для создания ярлыка",
+            "could not start PowerShell to create the shortcut",
+        ))?;
     if !status.success() {
-        bail!("не удалось создать ярлык");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "не удалось создать ярлык",
+                "could not create the shortcut"
+            )
+        );
     }
     if !shortcut_path.is_file() {
-        bail!("ярлык не был создан");
+        bail!(
+            "{}",
+            pick(lang, "ярлык не был создан", "the shortcut was not created")
+        );
     }
     Ok(())
 }
@@ -226,27 +260,49 @@ pub fn detect_installed(layout: &InstallLayout) -> Option<InstalledApp> {
     None
 }
 
-pub fn run_uninstall_script(install_dir: &Path) -> Result<()> {
+pub fn run_uninstall_script(install_dir: &Path, lang: Language) -> Result<()> {
     let script = install_dir.join("uninstall.ps1");
     if !script.is_file() {
-        bail!("не найден uninstall.ps1. Удаление невозможно");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "не найден uninstall.ps1. Удаление невозможно",
+                "uninstall.ps1 was not found. Cannot uninstall"
+            )
+        );
     }
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&script)
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ]);
+    command.arg(&script);
+    if cfg!(test) {
+        command.env("RUSTLOAD_TEST_SKIP_FIREWALL", "1");
+    }
+    let status = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .context("не удалось запустить uninstall.ps1")?;
+        .context(pick(
+            lang,
+            "не удалось запустить uninstall.ps1",
+            "could not start uninstall.ps1",
+        ))?;
     if !status.success() {
-        bail!("не удалось удалить RustLoad. Закройте приложение и повторите");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "не удалось удалить RustLoad. Закройте приложение и повторите",
+                "could not uninstall RustLoad. Close the app and try again"
+            )
+        );
     }
     Ok(())
 }
@@ -255,21 +311,45 @@ fn hkcu() -> RegKey {
     RegKey::predef(HKEY_CURRENT_USER)
 }
 
-fn set_default(reg: &RegKey, subkey: &str, value: &str) -> Result<()> {
-    let (key, _) = reg
-        .create_subkey(subkey)
-        .with_context(|| format!("не удалось открыть ключ реестра {subkey}"))?;
-    key.set_value("", &value)
-        .with_context(|| format!("не удалось записать значение в {subkey}"))?;
+fn set_default(reg: &RegKey, subkey: &str, value: &str, lang: Language) -> Result<()> {
+    let (key, _) = reg.create_subkey(subkey).with_context(|| {
+        choose(
+            lang,
+            format!("не удалось открыть ключ реестра {subkey}"),
+            format!("could not open registry key {subkey}"),
+        )
+    })?;
+    key.set_value("", &value).with_context(|| {
+        choose(
+            lang,
+            format!("не удалось записать значение в {subkey}"),
+            format!("could not write a value to {subkey}"),
+        )
+    })?;
     Ok(())
 }
 
-fn set_string(reg: &RegKey, subkey: &str, name: &str, value: &str) -> Result<()> {
-    let (key, _) = reg
-        .create_subkey(subkey)
-        .with_context(|| format!("не удалось открыть ключ реестра {subkey}"))?;
-    key.set_value(name, &value)
-        .with_context(|| format!("не удалось записать {name} в {subkey}"))?;
+fn set_string(
+    reg: &RegKey,
+    subkey: &str,
+    name: &str,
+    value: &str,
+    lang: Language,
+) -> Result<()> {
+    let (key, _) = reg.create_subkey(subkey).with_context(|| {
+        choose(
+            lang,
+            format!("не удалось открыть ключ реестра {subkey}"),
+            format!("could not open registry key {subkey}"),
+        )
+    })?;
+    key.set_value(name, &value).with_context(|| {
+        choose(
+            lang,
+            format!("не удалось записать {name} в {subkey}"),
+            format!("could not write {name} to {subkey}"),
+        )
+    })?;
     Ok(())
 }
 
@@ -312,28 +392,53 @@ fn protected_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn validate_install_dir(dir: &Path) -> Result<()> {
+pub fn validate_install_dir(dir: &Path, lang: Language) -> Result<()> {
     if dir.as_os_str().is_empty() {
-        bail!("укажите папку установки");
+        bail!("{}", pick(lang, "укажите папку установки", "choose an installation folder"));
     }
     if dir.exists() && !dir.is_dir() {
-        bail!("папка установки занята файлом");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "папка установки занята файлом",
+                "the installation folder path is occupied by a file"
+            )
+        );
     }
     let Some(norm) = normalized_path(dir) else {
-        bail!("некорректный путь установки");
+        bail!("{}", pick(lang, "некорректный путь установки", "invalid installation path"));
     };
     if dir.parent().is_none() || norm.len() <= 3 {
-        bail!("выберите папку, а не корень диска");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "выберите папку, а не корень диска",
+                "choose a folder, not a drive root"
+            )
+        );
     }
     for protected in protected_dirs() {
         if normalized_path(&protected).as_deref() == Some(norm.as_str()) {
-            bail!("эта папка защищена. Выберите пустую папку или папку с установленным RustLoad");
+            bail!(
+                "{}",
+                pick(
+                    lang,
+                    "эта папка защищена. Выберите пустую папку или папку с установленным RustLoad",
+                    "this folder is protected. Choose an empty folder or a folder with RustLoad installed"
+                )
+            );
         }
     }
     if dir.is_dir() {
-        for entry in
-            fs::read_dir(dir).with_context(|| format!("не удалось прочитать {}", dir.display()))?
-        {
+        for entry in fs::read_dir(dir).with_context(|| {
+            choose(
+                lang,
+                format!("не удалось прочитать {}", dir.display()),
+                format!("could not read {}", dir.display()),
+            )
+        })? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let owned = matches!(
@@ -341,7 +446,14 @@ pub fn validate_install_dir(dir: &Path) -> Result<()> {
                 "rustload.exe" | "rustload.exe.new" | "uninstall.ps1"
             ) && entry.path().is_file();
             if !owned {
-                bail!("папка установки должна быть пустой или содержать только RustLoad");
+                bail!(
+                    "{}",
+                    pick(
+                        lang,
+                        "папка установки должна быть пустой или содержать только RustLoad",
+                        "the installation folder must be empty or contain only RustLoad"
+                    )
+                );
             }
         }
     }
@@ -441,17 +553,27 @@ fn restore_key(root: &RegKey, path: &str, backup: &RegBackup) {
     }
 }
 
-fn set_open_with_progid(reg: &RegKey, torrent_key: &str) -> Result<()> {
+fn set_open_with_progid(reg: &RegKey, torrent_key: &str, lang: Language) -> Result<()> {
     let path = format!("{torrent_key}\\OpenWithProgids");
-    let (key, _) = reg
-        .create_subkey(&path)
-        .with_context(|| format!("не удалось открыть ключ реестра {path}"))?;
+    let (key, _) = reg.create_subkey(&path).with_context(|| {
+        choose(
+            lang,
+            format!("не удалось открыть ключ реестра {path}"),
+            format!("could not open registry key {path}"),
+        )
+    })?;
     let raw = RegValue {
         bytes: Cow::Borrowed(&[]),
         vtype: RegType::REG_NONE,
     };
     key.set_raw_value("RustLoad.Torrent", &raw)
-        .with_context(|| format!("не удалось записать значение в {path}"))?;
+        .with_context(|| {
+            choose(
+                lang,
+                format!("не удалось записать значение в {path}"),
+                format!("could not write a value to {path}"),
+            )
+        })?;
     Ok(())
 }
 
@@ -472,22 +594,36 @@ fn install_app_inner(
     fail_after: Option<InstallStep>,
 ) -> Result<()> {
     let install_dir = &request.install_dir;
-    validate_install_dir(install_dir)?;
-    validate_writable_dir(install_dir)
-        .with_context(|| format!("папка установки недоступна: {}", install_dir.display()))?;
+    let lang = request.language;
+    validate_install_dir(install_dir, lang)?;
+    validate_writable_dir(install_dir).with_context(|| {
+        choose(
+            lang,
+            format!("папка установки недоступна: {}", install_dir.display()),
+            format!("installation folder is unavailable: {}", install_dir.display()),
+        )
+    })?;
 
     let tmp_exe = install_dir.join("rustload.exe.new");
     let target_exe = install_dir.join("rustload.exe");
 
     let write_result = (|| -> Result<()> {
-        let mut file = File::create(&tmp_exe)
-            .with_context(|| format!("не удалось создать {}", tmp_exe.display()))?;
+        let mut file = File::create(&tmp_exe).with_context(|| {
+            choose(
+                lang,
+                format!("не удалось создать {}", tmp_exe.display()),
+                format!("could not create {}", tmp_exe.display()),
+            )
+        })?;
         progress(0.0, InstallStep::Files);
         let mut written = 0usize;
         while written < payload.len() {
             let end = (written + 1024 * 1024).min(payload.len());
-            file.write_all(&payload[written..end])
-                .context("не удалось записать rustload.exe")?;
+            file.write_all(&payload[written..end]).context(pick(
+                lang,
+                "не удалось записать rustload.exe",
+                "could not write rustload.exe",
+            ))?;
             written = end;
             progress(
                 0.7 * (written as f32 / payload.len() as f32),
@@ -497,7 +633,11 @@ fn install_app_inner(
         if payload.is_empty() {
             progress(0.7, InstallStep::Files);
         }
-        file.flush().context("не удалось записать rustload.exe")?;
+        file.flush().context(pick(
+            lang,
+            "не удалось записать rustload.exe",
+            "could not write rustload.exe",
+        ))?;
         drop(file);
         Ok(())
     })();
@@ -508,15 +648,19 @@ fn install_app_inner(
 
     if target_exe.exists() && fs::remove_file(&target_exe).is_err() {
         let _ = fs::remove_file(&tmp_exe);
-        bail!(BUSY_EXE);
+        bail!("{}", busy_exe(lang));
     }
     if fs::rename(&tmp_exe, &target_exe).is_err() {
         let _ = fs::remove_file(&tmp_exe);
-        bail!(BUSY_EXE);
+        bail!("{}", busy_exe(lang));
     }
 
     if let Err(err) = fs::write(install_dir.join("uninstall.ps1"), UNINSTALL_SCRIPT) {
-        return Err(err).context("не удалось записать uninstall.ps1");
+        return Err(err).context(pick(
+            lang,
+            "не удалось записать uninstall.ps1",
+            "could not write uninstall.ps1",
+        ));
     }
 
     let reg = hkcu();
@@ -544,11 +688,11 @@ fn install_app_inner(
         }
         if request.start_menu_shortcut {
             start_shortcut_attempted = true;
-            create_shortcut(&layout.shortcut_path, &target_exe)?;
+            create_shortcut(&layout.shortcut_path, &target_exe, lang)?;
         }
         if request.desktop_shortcut {
             desktop_shortcut_attempted = true;
-            create_shortcut(&layout.desktop_shortcut_path, &target_exe)?;
+            create_shortcut(&layout.desktop_shortcut_path, &target_exe, lang)?;
         }
         if request.start_menu_shortcut || request.desktop_shortcut {
             progress(0.8, InstallStep::Shortcut);
@@ -560,33 +704,38 @@ fn install_app_inner(
         if request.associate {
             association_attempted = true;
             progress(0.8, InstallStep::Association);
-            set_default(&reg, &torrent_path, "RustLoad.Torrent")?;
-            set_open_with_progid(&reg, &torrent_path)?;
+            set_default(&reg, &torrent_path, "RustLoad.Torrent", lang)?;
+            set_open_with_progid(&reg, &torrent_path, lang)?;
             let exe_str = target_exe.to_string_lossy();
-            set_default(&reg, &progid_path, "Торрент-файл RustLoad")?;
-            set_string(&reg, &progid_path, "FriendlyAppName", "RustLoad")?;
+            set_default(
+                &reg,
+                &progid_path,
+                pick(lang, "Торрент-файл RustLoad", "RustLoad torrent file"),
+                lang,
+            )?;
+            set_string(&reg, &progid_path, "FriendlyAppName", "RustLoad", lang)?;
             set_default(
                 &reg,
                 &format!("{progid_path}\\DefaultIcon"),
                 &format!("\"{exe_str}\",0"),
-            )?;
+             lang)?;
             set_default(
                 &reg,
                 &format!("{progid_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
-            )?;
-            set_default(&reg, &magnet_path, "URL:BitTorrent Magnet Link")?;
-            set_string(&reg, &magnet_path, "URL Protocol", "")?;
+             lang)?;
+            set_default(&reg, &magnet_path, "URL:BitTorrent Magnet Link", lang)?;
+            set_string(&reg, &magnet_path, "URL Protocol", "", lang)?;
             set_default(
                 &reg,
                 &format!("{magnet_path}\\DefaultIcon"),
                 &format!("\"{exe_str}\",0"),
-            )?;
+             lang)?;
             set_default(
                 &reg,
                 &format!("{magnet_path}\\shell\\open\\command"),
                 &format!("\"{exe_str}\" \"%1\""),
-            )?;
+             lang)?;
             notify_shell_association_changed();
             progress(0.9, InstallStep::Association);
             if fail_after == Some(InstallStep::Association) {
@@ -600,15 +749,15 @@ fn install_app_inner(
         let exe_str = target_exe.to_string_lossy();
         let install_str = install_dir.to_string_lossy();
         let script_path = install_dir.join("uninstall.ps1");
-        set_string(&reg, uninstall_key, "DisplayName", "RustLoad")?;
-        set_string(&reg, uninstall_key, "DisplayVersion", &request.app_version)?;
-        set_string(&reg, uninstall_key, "InstallLocation", &install_str)?;
+        set_string(&reg, uninstall_key, "DisplayName", "RustLoad", lang)?;
+        set_string(&reg, uninstall_key, "DisplayVersion", &request.app_version, lang)?;
+        set_string(&reg, uninstall_key, "InstallLocation", &install_str, lang)?;
         set_string(
             &reg,
             uninstall_key,
             "DisplayIcon",
             &format!("\"{exe_str}\",0"),
-        )?;
+         lang)?;
         set_string(
             &reg,
             uninstall_key,
@@ -617,10 +766,14 @@ fn install_app_inner(
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
                 script_path.display()
             ),
-        )?;
-        let (key, _) = reg
-            .create_subkey(uninstall_key)
-            .with_context(|| format!("не удалось открыть ключ реестра {uninstall_key}"))?;
+         lang)?;
+        let (key, _) = reg.create_subkey(uninstall_key).with_context(|| {
+            choose(
+                lang,
+                format!("не удалось открыть ключ реестра {uninstall_key}"),
+                format!("could not open registry key {uninstall_key}"),
+            )
+        })?;
         key.set_value("NoModify", &1u32)?;
         key.set_value("NoRepair", &1u32)?;
         let estimated_kb = (payload.len() as u64 + UNINSTALL_SCRIPT.len() as u64)
@@ -631,25 +784,31 @@ fn install_app_inner(
         // Register the app as a real Win32 application so Windows Search,
         // Run and Open With can find it, not only the .torrent ProgID.
         registration_attempted = true;
-        set_default(&reg, &layout.app_paths_key, &exe_str)?;
-        set_string(&reg, &layout.app_paths_key, "Path", &install_str)?;
-        set_string(&reg, &application_key, "FriendlyAppName", "RustLoad")?;
+        set_default(&reg, &layout.app_paths_key, &exe_str, lang)?;
+        set_string(&reg, &layout.app_paths_key, "Path", &install_str, lang)?;
+        set_string(&reg, &application_key, "FriendlyAppName", "RustLoad", lang)?;
         set_default(
             &reg,
             &format!("{application_key}\\shell\\open\\command"),
             &format!("\"{exe_str}\" \"%1\""),
-        )?;
+         lang)?;
         set_default(
             &reg,
             &format!("{application_key}\\DefaultIcon"),
             &format!("\"{exe_str}\",0"),
-        )?;
+         lang)?;
         if request.associate {
-            set_string(&reg, &application_key, "ApplicationCompany", "RustLoad")?;
-            set_string(&reg, &application_key, "ApplicationName", "RustLoad")?;
+            set_string(&reg, &application_key, "ApplicationCompany", "RustLoad", lang)?;
+            set_string(&reg, &application_key, "ApplicationName", "RustLoad", lang)?;
             let (supported, _) = reg
                 .create_subkey(format!("{application_key}\\SupportedTypes"))
-                .with_context(|| format!("не удалось открыть ключ реестра {application_key}"))?;
+                .with_context(|| {
+                    choose(
+                        lang,
+                        format!("не удалось открыть ключ реестра {application_key}"),
+                        format!("could not open registry key {application_key}"),
+                    )
+                })?;
             supported.set_value(".torrent", &"")?;
         }
 
@@ -659,7 +818,12 @@ fn install_app_inner(
         }
         if !target_exe.is_file() {
             bail!(
-                "антивирус удалил rustload.exe во время установки. Разрешите файл в Защитнике Windows и нажмите «Повторить»"
+                "{}",
+                pick(
+                    lang,
+                    "антивирус удалил rustload.exe во время установки. Разрешите файл в Защитнике Windows и нажмите «Повторить»",
+                    "antivirus removed rustload.exe during installation. Allow the file in Windows Security and click Retry"
+                )
             );
         }
         Ok(())
@@ -709,7 +873,12 @@ pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
     let _ = (pid, timeout_ms);
 }
 
-fn replace_file_with_retry(tmp: &Path, target: &Path, timeout: std::time::Duration) -> Result<()> {
+fn replace_file_with_retry(
+    tmp: &Path,
+    target: &Path,
+    timeout: std::time::Duration,
+    lang: Language,
+) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let remove_ok = match fs::remove_file(target) {
@@ -721,7 +890,7 @@ fn replace_file_with_retry(tmp: &Path, target: &Path, timeout: std::time::Durati
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
-            bail!(BUSY_EXE);
+            bail!("{}", busy_exe(lang));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
@@ -736,27 +905,54 @@ pub fn update_installed_app(
     app_version: &str,
     layout: &InstallLayout,
 ) -> Result<()> {
-    let install_dir = target_exe
-        .parent()
-        .context("не удалось определить папку обновления")?;
-    validate_writable_dir(install_dir)
-        .with_context(|| format!("папка установки недоступна: {}", install_dir.display()))?;
+    let lang = crate::i18n::system_language();
+    let install_dir = target_exe.parent().context(pick(
+        lang,
+        "не удалось определить папку обновления",
+        "could not determine the update folder",
+    ))?;
+    validate_writable_dir(install_dir).with_context(|| {
+        choose(
+            lang,
+            format!("папка установки недоступна: {}", install_dir.display()),
+            format!("installation folder is unavailable: {}", install_dir.display()),
+        )
+    })?;
     let tmp_exe = target_exe.with_extension("exe.new");
     {
-        let mut file = File::create(&tmp_exe)
-            .with_context(|| format!("не удалось создать {}", tmp_exe.display()))?;
-        file.write_all(payload)
-            .context("не удалось записать rustload.exe")?;
-        file.flush().context("не удалось записать rustload.exe")?;
+        let mut file = File::create(&tmp_exe).with_context(|| {
+            choose(
+                lang,
+                format!("не удалось создать {}", tmp_exe.display()),
+                format!("could not create {}", tmp_exe.display()),
+            )
+        })?;
+        file.write_all(payload).context(pick(
+            lang,
+            "не удалось записать rustload.exe",
+            "could not write rustload.exe",
+        ))?;
+        file.flush().context(pick(
+            lang,
+            "не удалось записать rustload.exe",
+            "could not write rustload.exe",
+        ))?;
     }
     if let Err(err) =
-        replace_file_with_retry(&tmp_exe, target_exe, std::time::Duration::from_secs(25))
+        replace_file_with_retry(&tmp_exe, target_exe, std::time::Duration::from_secs(25), lang)
     {
         let _ = fs::remove_file(&tmp_exe);
         return Err(err);
     }
     if !target_exe.is_file() {
-        bail!("антивирус удалил rustload.exe во время обновления");
+        bail!(
+            "{}",
+            pick(
+                lang,
+                "антивирус удалил rustload.exe во время обновления",
+                "antivirus removed rustload.exe during the update"
+            )
+        );
     }
 
     let reg = hkcu();
@@ -767,17 +963,21 @@ pub fn update_installed_app(
         .and_then(|key| key.get_value::<String, _>("InstallLocation").ok())
         .is_some_and(|loc| normalized_path(Path::new(&loc)) == normalized_path(install_dir));
     if installed {
-        fs::write(&script_path, UNINSTALL_SCRIPT).context("не удалось записать uninstall.ps1")?;
+        fs::write(&script_path, UNINSTALL_SCRIPT).context(pick(
+            lang,
+            "не удалось записать uninstall.ps1",
+            "could not write uninstall.ps1",
+        ))?;
         let exe_str = target_exe.to_string_lossy();
         let install_str = install_dir.to_string_lossy();
-        set_string(&reg, &layout.uninstall_key, "DisplayVersion", app_version)?;
-        set_string(&reg, &layout.uninstall_key, "InstallLocation", &install_str)?;
+        set_string(&reg, &layout.uninstall_key, "DisplayVersion", app_version, lang)?;
+        set_string(&reg, &layout.uninstall_key, "InstallLocation", &install_str, lang)?;
         set_string(
             &reg,
             &layout.uninstall_key,
             "DisplayIcon",
             &format!("\"{exe_str}\",0"),
-        )?;
+         lang)?;
         set_string(
             &reg,
             &layout.uninstall_key,
@@ -786,7 +986,7 @@ pub fn update_installed_app(
                 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
                 script_path.display()
             ),
-        )?;
+         lang)?;
         if let Ok(key) =
             reg.open_subkey_with_flags(&layout.uninstall_key, winreg::enums::KEY_SET_VALUE)
         {
@@ -795,20 +995,20 @@ pub fn update_installed_app(
                 .max(1) as u32;
             let _ = key.set_value("EstimatedSize", &estimated_kb);
         }
-        let _ = set_default(&reg, &layout.app_paths_key, &exe_str);
-        let _ = set_string(&reg, &layout.app_paths_key, "Path", &install_str);
+        let _ = set_default(&reg, &layout.app_paths_key, &exe_str, lang);
+        let _ = set_string(&reg, &layout.app_paths_key, "Path", &install_str, lang);
         let application_key = format!("{}\\Applications\\rustload.exe", layout.classes_root);
         let exe_quoted = format!("\"{exe_str}\" \"%1\"");
         let _ = set_default(
             &reg,
             &format!("{application_key}\\shell\\open\\command"),
             &exe_quoted,
-        );
+         lang);
         let _ = set_default(
             &reg,
             &format!("{application_key}\\DefaultIcon"),
             &format!("\"{exe_str}\",0"),
-        );
+         lang);
     }
     Ok(())
 }
@@ -870,6 +1070,7 @@ mod tests {
             associate,
             desktop_shortcut: true,
             start_menu_shortcut: true,
+            language: Language::Russian,
         }
     }
 
@@ -1176,9 +1377,9 @@ mod tests {
                 .is_err()
         );
 
-        assert!(validate_install_dir(Path::new(r"C:\")).is_err());
+        assert!(validate_install_dir(Path::new(r"C:\"), Language::Russian).is_err());
         if let Some(windir) = std::env::var_os("WINDIR") {
-            assert!(validate_install_dir(Path::new(&windir)).is_err());
+            assert!(validate_install_dir(Path::new(&windir), Language::Russian).is_err());
         }
     }
 
@@ -1595,6 +1796,7 @@ mod tests {
                 associate: true,
                 desktop_shortcut: true,
                 start_menu_shortcut: true,
+                language: Language::Russian,
             },
             &layout,
             &mut |_, step| steps.push(step),
@@ -1840,6 +2042,18 @@ mod tests {
     }
 
     #[test]
+    fn install_errors_are_localized() {
+        let english = validate_install_dir(Path::new(""), Language::English)
+            .unwrap_err()
+            .to_string();
+        assert!(english.contains("choose an installation folder"), "{english}");
+        let russian = validate_install_dir(Path::new(""), Language::Russian)
+            .unwrap_err()
+            .to_string();
+        assert!(russian.contains("укажите папку установки"), "{russian}");
+    }
+
+    #[test]
     fn survey_url_is_used_only_when_not_empty() {
         assert_eq!(non_empty_url(""), None);
         assert_eq!(non_empty_url("   "), None);
@@ -1857,13 +2071,13 @@ mod tests {
             &tmp.join("uninstall.ps1"),
             b"Set-Content -LiteralPath (Join-Path $PSScriptRoot 'ran.txt') -Value 'ok'\r\nexit 0\r\n",
         );
-        run_uninstall_script(tmp.path()).unwrap();
+        run_uninstall_script(tmp.path(), Language::Russian).unwrap();
         assert_eq!(fs::read(tmp.join("ran.txt")).unwrap(), b"ok\r\n");
 
         write_file(&tmp.join("uninstall.ps1"), b"exit 7\r\n");
-        assert!(run_uninstall_script(tmp.path()).is_err());
+        assert!(run_uninstall_script(tmp.path(), Language::Russian).is_err());
 
         let empty = TempDir::new("uninstall-runner-empty");
-        assert!(run_uninstall_script(empty.path()).is_err());
+        assert!(run_uninstall_script(empty.path(), Language::Russian).is_err());
     }
 }
