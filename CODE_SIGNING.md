@@ -40,6 +40,17 @@ SignPath names used in the workflow (repository variables in parentheses):
 
 The API token is stored only in the `SIGNPATH_API_TOKEN` repository secret.
 
+## Local signing
+
+Local builds through `scripts\build.ps1` can sign with a PFX or a certificate in the Windows store. Pass `-NoSign` to skip signing completely.
+
+- `RUSTLOAD_SIGN_PFX` and `RUSTLOAD_SIGN_PFX_PASSWORD`: PFX path and password.
+- `RUSTLOAD_SIGN_THUMBPRINT`: certificate thumbprint in `Cert:\CurrentUser\My` (used when no PFX is set).
+- `RUSTLOAD_SIGN_TIMESTAMP_URL`: timestamp server, `http://timestamp.digicert.com` by default (`none` disables timestamping).
+- `RUSTLOAD_SIGNTOOL`: path to `signtool.exe` if it is not in `PATH` or Windows Kits.
+
+A self-signed certificate is suitable only for checking the pipeline and must not be used for public releases.
+
 ## Privacy policy
 
 See [PRIVACY.md](PRIVACY.md).
