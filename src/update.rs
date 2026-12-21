@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 /// with the RUSTLOAD_UPDATE_REPO environment variable in CI.
 pub const UPDATE_REPO: &str = match option_env!("RUSTLOAD_UPDATE_REPO") {
     Some(repo) => repo,
-    None => "ogzk/RustLoad",
+    None => "ogzk910/RustLoad",
 };
 
 pub const SETUP_ASSET: &str = "RustLoad-Setup.exe";

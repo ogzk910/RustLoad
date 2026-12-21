@@ -15,7 +15,7 @@ fn main() {
         res.set("LegalCopyright", "Copyright (c) 2026 RustLoad contributors");
         res.set("OriginalFilename", "RustLoad.exe");
         res.set("InternalName", "RustLoad");
-        res.set("Comments", "https://github.com/ogzk/RustLoad");
+        res.set("Comments", "https://github.com/ogzk910/RustLoad");
         res.set("FileVersion", &version);
         res.set("ProductVersion", &version);
         res.set_manifest(&format!(

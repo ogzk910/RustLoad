@@ -22,7 +22,7 @@ When you add a torrent or magnet link, RustLoad connects to trackers, DHT nodes,
 
 ### Update checks
 
-RustLoad can check GitHub for a new release at startup. The request is an HTTPS `GET` to `https://api.github.com/repos/<repository>/releases/latest` (the default repository is `ogzk/RustLoad`; release builds use the repository the build came from). The request includes standard HTTP data such as your IP address, the `RustLoad/<version>` user agent, and the time of the request. No account identifiers, download list, file names, or torrent metadata are sent.
+RustLoad can check GitHub for a new release at startup. The request is an HTTPS `GET` to `https://api.github.com/repos/<repository>/releases/latest` (the default repository is `ogzk910/RustLoad`; release builds use the repository the build came from). The request includes standard HTTP data such as your IP address, the `RustLoad/<version>` user agent, and the time of the request. No account identifiers, download list, file names, or torrent metadata are sent.
 
 Automatic update checks at startup can be disabled during installation or later in Settings: open Settings, then turn off `Check for updates at startup`. The manual `Check for updates` button always remains available.
 

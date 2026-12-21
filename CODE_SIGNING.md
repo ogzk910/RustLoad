@@ -16,9 +16,9 @@ Signed files show `SignPath Foundation` as the publisher in the Windows Authenti
 
 The project is maintained by a single maintainer:
 
-- Authors and maintainers: [@ogzk](https://github.com/ogzk)
-- Reviewers: [@ogzk](https://github.com/ogzk)
-- Approvers: [@ogzk](https://github.com/ogzk)
+- Authors and maintainers: [@ogzk910](https://github.com/ogzk910)
+- Reviewers: [@ogzk910](https://github.com/ogzk910)
+- Approvers: [@ogzk910](https://github.com/ogzk910)
 
 Pull requests from outside contributors are reviewed before merge. Every SignPath signing request is approved manually by a maintainer. All team members use multi-factor authentication for GitHub and SignPath.
 

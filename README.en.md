@@ -122,7 +122,7 @@ Local builds through `scripts\build.ps1` still support signing with a PFX or a c
 
 The app checks the latest GitHub release at startup (this check can be disabled in the installer or in Settings) and by the Check for updates button in Settings. If a newer version is available, an Update button appears in the toolbar: it downloads `RustLoad-Setup.exe` and the `.sha256` file, verifies the checksum, starts the installer in silent `--update` mode, replaces `rustload.exe` and `uninstall.ps1`, updates the version in the uninstall entry, and restarts the app with `--whats-new`. After restart, the What's new window is shown once with the current version section from `CHANGELOG.md` or `CHANGELOG.en.md`. Check [PRIVACY.md](PRIVACY.md) for the data sent by update checks.
 
-The repository used for update checks is set by the `RUSTLOAD_UPDATE_REPO` environment variable at build time (in GitHub Actions it is automatically `${{ github.repository }}`). Local builds default to `ogzk/RustLoad`.
+The repository used for update checks is set by the `RUSTLOAD_UPDATE_REPO` environment variable at build time (in GitHub Actions it is automatically `${{ github.repository }}`). Local builds default to `ogzk910/RustLoad`.
 
 ## Tray and closing the window
 
