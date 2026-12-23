@@ -12,7 +12,7 @@ RustLoad stores its settings and state locally in its data folder:
 
 The folder contains:
 
-- `config.json`: language, theme, speed limits, queue limit, network settings, window placement, and update check preference.
+- `config.json`: language, theme, speed limits, queue limit, network settings, security settings, window placement, and update check preference.
 - `state.json` and the `torrents` folder: the list of added torrents, selected files, pause state, and cached `.torrent` metadata needed to restore downloads.
 - `rustload.log`: a local diagnostic log.
 - `updates`: update installers downloaded at your request.
@@ -21,6 +21,15 @@ The folder contains:
 If Start at login is enabled, RustLoad creates a local autostart entry: a registry value on Windows, a LaunchAgent plist in `~/Library/LaunchAgents` on macOS, or a desktop entry in `~/.config/autostart` on Linux. Disabling the setting removes it.
 
 Downloads are saved to the download folder you choose. Nothing from these local files is uploaded by RustLoad.
+
+## Security checks
+
+The post-download file check is off by default and can be enabled in the Security section of Settings (`Check files after completion`). When enabled, it works locally and does not send data anywhere:
+
+- SHA-256 checksums are computed locally for downloaded files when the download finishes. They are shown in the app and copied to the clipboard only when you click the copy button.
+- The Microsoft Defender scan on Windows runs the local `MpCmdRun.exe` tool on the downloaded folder. RustLoad does not send file names, hashes, or scan results over the network.
+
+The setting is stored in `config.json`. RustLoad does not block or remove files from a torrent.
 
 ## Network connections
 

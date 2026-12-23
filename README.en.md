@@ -27,6 +27,7 @@ RustLoad opens `.torrent` files and magnet links, shows downloads with speed and
 - Downloading and seeding: pause, resume, retry, speed limits, visible seeding after 100%, and stop rules for ratio or completion.
 - Queue: configure concurrent downloads, keep FIFO order, and restore the queue, pauses, and progress after restart.
 - Network: listening port, SOCKS5 proxy, and UPnP. Network settings apply after restart.
+- Post-download file check (off by default): the Security section of Settings can enable SHA-256 computation for downloaded files and a local Microsoft Defender scan of the folder on Windows.
 - Tray and notifications in the Windows build: minimize to tray during active downloads, completion notification, and taskbar progress.
 - Russian and English interface, light and dark themes, start at login, and start minimized to tray on Windows.
 - Automatic updates in the Windows build: version check, installer download with SHA-256 verification, and a What's new window after updating. In macOS and Linux the updates button opens the GitHub releases page.
