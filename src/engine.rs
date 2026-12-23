@@ -22,14 +22,15 @@ use tracing::{info, warn};
 use crate::format::{sanitize_folder_name, unique_folder_path};
 use crate::i18n::{Language, pick};
 use crate::model::{
-    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, PendingFileView, RawStats,
-    TorrentStatus, TorrentView, derive_status,
+    Banner, CheckState, EngineSnapshot, FatalError, FileDigest, HashCheck, LoadState,
+    PendingAddView, PendingFileView, RawStats, SafetyView, TorrentStatus, TorrentView,
+    derive_status,
 };
 use crate::paths::{check_download_dir_ready, validate_writable_dir};
 use crate::source::{magnet_display_label, parse_magnet_info_hash};
 use crate::store::{
-    NetworkSettings, PersistedState, SpeedSettings, TorrentRecord, cache_torrent, load_state,
-    read_cached_torrent, remove_cached_torrent, save_state,
+    NetworkSettings, PersistedState, SecuritySettings, SpeedSettings, TorrentRecord, cache_torrent,
+    load_state, read_cached_torrent, remove_cached_torrent, save_state,
 };
 use crate::tuning::TuningProfile;
 
@@ -43,6 +44,7 @@ pub struct EngineConfig {
     pub tuning: TuningProfile,
     pub speed: SpeedSettings,
     pub network: NetworkSettings,
+    pub security: SecuritySettings,
     pub language: Language,
 }
 
@@ -73,6 +75,7 @@ pub enum EngineCommand {
     UpdateSettings {
         speed: SpeedSettings,
         language: Language,
+        security: SecuritySettings,
     },
     SetUiHidden(bool),
     RetryStartup,
@@ -116,6 +119,8 @@ impl EngineHandle {
                 match runtime {
                     Ok(runtime) => {
                         runtime.block_on(run_engine(cfg, rx, snapshot_for_thread, on_update));
+                        // Do not wait on still-running hash/Defender blocking tasks.
+                        runtime.shutdown_timeout(Duration::from_millis(100));
                     }
                     Err(err) => {
                         {
@@ -436,6 +441,20 @@ struct Row {
     auto_paused: bool,
     queued: bool,
     queue_order: u64,
+    safety: SafetyView,
+    checks_started: bool,
+    safety_token: u64,
+}
+
+struct SafetyOutcome {
+    info_hash: String,
+    token: u64,
+    result: SafetyResult,
+}
+
+enum SafetyResult {
+    Scan(CheckState),
+    Hashes(HashCheck),
 }
 
 struct PendingFile {
@@ -512,12 +531,14 @@ struct Engine {
     tuning: TuningProfile,
     speed: SpeedSettings,
     network: NetworkSettings,
+    security: SecuritySettings,
     language: Language,
     session: Option<Arc<Session>>,
     rows: Vec<Row>,
     pending_add: Option<PendingAdd>,
     pending_magnet: Option<PendingMagnet>,
     magnet_tx: UnboundedSender<MagnetOutcome>,
+    safety_tx: UnboundedSender<SafetyOutcome>,
     banner: Option<Banner>,
     fatal: Option<FatalError>,
     load: LoadState,
@@ -525,6 +546,7 @@ struct Engine {
     ui_hidden: bool,
     wants_session: bool,
     next_queue_order: u64,
+    next_safety_token: u64,
     snapshot: Arc<Mutex<EngineSnapshot>>,
     on_update: Arc<dyn Fn() + Send + Sync>,
 }
@@ -549,18 +571,21 @@ async fn run_engine(
     on_update: Arc<dyn Fn() + Send + Sync>,
 ) {
     let (magnet_tx, mut magnet_rx) = unbounded_channel::<MagnetOutcome>();
+    let (safety_tx, mut safety_rx) = unbounded_channel::<SafetyOutcome>();
     let mut engine = Engine {
         data_dir: cfg.data_dir,
         download_dir: cfg.download_dir,
         tuning: cfg.tuning,
         speed: cfg.speed.sanitized(),
         network: cfg.network.sanitized(),
+        security: cfg.security,
         language: cfg.language,
         session: None,
         rows: Vec::new(),
         pending_add: None,
         pending_magnet: None,
         magnet_tx,
+        safety_tx,
         banner: None,
         fatal: None,
         load: LoadState::Restoring,
@@ -568,6 +593,7 @@ async fn run_engine(
         ui_hidden: false,
         wants_session: false,
         next_queue_order: 0,
+        next_safety_token: 0,
         snapshot,
         on_update,
     };
@@ -589,6 +615,11 @@ async fn run_engine(
             outcome = magnet_rx.recv() => {
                 if let Some(outcome) = outcome {
                     engine.finish_magnet(outcome);
+                }
+            }
+            outcome = safety_rx.recv() => {
+                if let Some(outcome) = outcome {
+                    engine.finish_safety(outcome);
                 }
             }
             _ = tokio::time::sleep_until(next_tick) => {
@@ -834,6 +865,26 @@ fn read_pending_torrent(
     })
 }
 
+fn files_to_hash(data_dir: &Path, record: &TorrentRecord) -> Result<Vec<(String, PathBuf)>> {
+    let bytes = read_cached_torrent(data_dir, record)?;
+    let meta = torrent_from_bytes(&bytes)?;
+    let validated = meta.info.data.validate()?;
+    let mut files = Vec::new();
+    for (index, file) in validated.iter_file_details().enumerate() {
+        if file.attrs().padding {
+            continue;
+        }
+        if let Some(only) = &record.only_files
+            && !only.contains(&index)
+        {
+            continue;
+        }
+        let name = file.filename.to_string();
+        files.push((name.clone(), record.output_folder.join(&name)));
+    }
+    Ok(files)
+}
+
 impl Engine {
     fn save_rows(&self) {
         let state = PersistedState {
@@ -1033,6 +1084,7 @@ impl Engine {
                 record.auto_paused = true;
                 state_changed = true;
             }
+            let checks_started = record.finished;
             rows.push(Row {
                 record,
                 handle,
@@ -1043,6 +1095,9 @@ impl Engine {
                 auto_paused,
                 queued: false,
                 queue_order: persisted_len - persisted_index as u64,
+                safety: SafetyView::default(),
+                checks_started,
+                safety_token: 0,
             });
         }
 
@@ -1059,8 +1114,10 @@ impl Engine {
                 auto_paused: false,
                 download_root: None,
                 only_files: handle.only_files(),
+                finished: false,
             };
             let folder_exists = record.output_folder.is_dir();
+            let checks_started = handle.stats().finished;
             rows.push(Row {
                 record,
                 handle: Some(handle),
@@ -1071,6 +1128,9 @@ impl Engine {
                 auto_paused: false,
                 queued: false,
                 queue_order: next_order,
+                safety: SafetyView::default(),
+                checks_started,
+                safety_token: 0,
             });
             next_order += 1;
             state_changed = true;
@@ -1177,9 +1237,14 @@ impl Engine {
                     self.publish_snapshot();
                 }
             }
-            EngineCommand::UpdateSettings { speed, language } => {
+            EngineCommand::UpdateSettings {
+                speed,
+                language,
+                security,
+            } => {
                 self.speed = speed.sanitized();
                 self.language = language;
+                self.security = security;
                 if let Some(session) = &self.session {
                     apply_session_limits(session, &self.speed);
                 }
@@ -1217,7 +1282,9 @@ impl Engine {
         self.cancel_magnet();
         self.save_rows();
         if let Some(session) = self.session.take() {
-            session.stop().await;
+            // librqbit's stop() always sleeps one second after cancelling its
+            // tasks; waiting that out blocks the window close on the UI thread.
+            let _ = tokio::time::timeout(Duration::from_millis(100), session.stop()).await;
             info!("engine stopped");
         }
     }
@@ -1266,7 +1333,113 @@ impl Engine {
 
     async fn tick(&mut self) {
         self.apply_auto_pauses().await;
+        self.start_safety_checks().await;
         self.reconcile_queue().await;
+        self.publish_snapshot();
+    }
+
+    async fn start_safety_checks(&mut self) {
+        for idx in 0..self.rows.len() {
+            let Some(handle) = self.rows[idx].handle.clone() else {
+                continue;
+            };
+            if self.rows[idx].checks_started || !handle.stats().finished {
+                continue;
+            }
+            self.rows[idx].checks_started = true;
+            if !self.security.check_after_complete {
+                continue;
+            }
+            self.next_safety_token = self.next_safety_token.wrapping_add(1);
+            let token = self.next_safety_token;
+            self.rows[idx].safety_token = token;
+            let info_hash = self.rows[idx].record.info_hash.clone();
+            {
+                self.rows[idx].safety.hashes = Some(HashCheck::Running);
+                let tx = self.safety_tx.clone();
+                match files_to_hash(&self.data_dir, &self.rows[idx].record) {
+                    Ok(files) => {
+                        let hash = info_hash.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut digests = Vec::with_capacity(files.len());
+                            let mut ok = true;
+                            for (name, path) in files {
+                                match crate::update::sha256_file(&path) {
+                                    Ok(sha256) => digests.push(FileDigest { name, sha256 }),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let result = if ok {
+                                HashCheck::Ready(digests)
+                            } else {
+                                HashCheck::Failed
+                            };
+                            let _ = tx.send(SafetyOutcome {
+                                info_hash: hash,
+                                token,
+                                result: SafetyResult::Hashes(result),
+                            });
+                        });
+                    }
+                    Err(_) => {
+                        let _ = self.safety_tx.send(SafetyOutcome {
+                            info_hash: info_hash.clone(),
+                            token,
+                            result: SafetyResult::Hashes(HashCheck::Failed),
+                        });
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                self.rows[idx].safety.scan = Some(CheckState::Running);
+                let folder = self.rows[idx].record.output_folder.clone();
+                let tx = self.safety_tx.clone();
+                let hash = info_hash.clone();
+                tokio::task::spawn_blocking(move || {
+                    let state = crate::safety::scan_with_defender(&folder);
+                    let _ = tx.send(SafetyOutcome {
+                        info_hash: hash,
+                        token,
+                        result: SafetyResult::Scan(state),
+                    });
+                });
+            }
+            #[cfg(not(windows))]
+            let _ = info_hash;
+        }
+    }
+
+    fn finish_safety(&mut self, outcome: SafetyOutcome) {
+        let Some(idx) = self.row_index(&outcome.info_hash) else {
+            return;
+        };
+        if self.rows[idx].safety_token != outcome.token {
+            return;
+        }
+        match outcome.result {
+            SafetyResult::Scan(state) => {
+                self.rows[idx].safety.scan = Some(state.clone());
+                if state == CheckState::Threats {
+                    let name = self.rows[idx].record.name.clone();
+                    let text = match self.language {
+                        Language::Russian => {
+                            format!(
+                                "Microsoft Defender нашёл угрозу в «{name}». Не открывайте скачанные файлы"
+                            )
+                        }
+                        Language::English => format!(
+                            "Microsoft Defender found a threat in \"{name}\". Do not open the downloaded files"
+                        ),
+                    };
+                    self.banner = Some(Banner::error(text));
+                }
+            }
+            SafetyResult::Hashes(hashes) => self.rows[idx].safety.hashes = Some(hashes),
+        }
         self.publish_snapshot();
     }
 
@@ -1905,6 +2078,7 @@ impl Engine {
                         auto_paused: false,
                         download_root: Some(root.clone()),
                         only_files,
+                        finished: false,
                     };
                     let queue_order = self.next_queue_order;
                     self.next_queue_order += 1;
@@ -1920,6 +2094,9 @@ impl Engine {
                             auto_paused: false,
                             queued: false,
                             queue_order,
+                            safety: SafetyView::default(),
+                            checks_started: false,
+                            safety_token: 0,
                         },
                     );
                     added = true;
@@ -2256,6 +2433,12 @@ impl Engine {
                         row.record.had_error = false;
                         state_changed = true;
                     }
+                    if matches!(status, TorrentStatus::Completed | TorrentStatus::Seeding)
+                        && !row.record.finished
+                    {
+                        row.record.finished = true;
+                        state_changed = true;
+                    }
                     if !matches!(status, TorrentStatus::Downloading) {
                         speed = 0;
                         eta = None;
@@ -2318,6 +2501,7 @@ impl Engine {
                 status,
                 output_folder: row.record.output_folder.clone(),
                 folder_exists: row.folder_exists,
+                safety: row.safety.clone(),
             });
         }
 
@@ -2401,6 +2585,7 @@ mod tests {
             tuning: tuning_for_test(),
             speed: SpeedSettings::default(),
             network: NetworkSettings::default(),
+            security: SecuritySettings::default(),
             language: Language::Russian,
         }
     }
@@ -2888,6 +3073,177 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_with_session_is_prompt() {
+        let tmp = TempDir::new("engine-shutdown-prompt");
+        let data = tmp.join("data");
+        let downloads = tmp.join("downloads");
+        let seed_root = tmp.join("seed");
+        write_file(&seed_root.join("file.bin"), b"hello rustload");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let bytes = rt.block_on(async {
+            let res = librqbit::create_torrent(
+                &seed_root,
+                librqbit::CreateTorrentOptions {
+                    name: Some("Shutdown latency"),
+                    trackers: vec!["http://127.0.0.1:1/announce".to_owned()],
+                    piece_length: Some(16384),
+                },
+                &librqbit::spawn_utils::BlockingSpawner::new(1),
+            )
+            .await
+            .unwrap();
+            res.as_bytes().unwrap().to_vec()
+        });
+        let torrent = tmp.join("shutdown.torrent");
+        write_file(&torrent, &bytes);
+
+        let handle = EngineHandle::spawn(engine_config(&data, &downloads), Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(20), |s| {
+            s.load == LoadState::Ready
+        });
+        add_and_confirm(&handle, vec![torrent]);
+        wait_until(&handle, Duration::from_secs(20), |s| {
+            s.torrents.len() == 1 && s.pending_add.is_none()
+        });
+        let started = Instant::now();
+        handle.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "shutdown took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn completed_download_reports_sha256() {
+        let tmp = TempDir::new("engine-safety-hash");
+        let seed_root = tmp.join("seed");
+        let payload = payload_bytes();
+        write_file(&seed_root.join("payload.bin"), &payload);
+        let leech_data = tmp.join("leech-data");
+        let leech_downloads = tmp.join("leech-downloads");
+
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let tracker = Tracker::start(peers.clone());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (torrent_bytes, seed_session) = rt.block_on(async {
+            let res = librqbit::create_torrent(
+                &seed_root,
+                librqbit::CreateTorrentOptions {
+                    name: Some("Проверка хеша"),
+                    trackers: vec![format!("http://{}/announce", tracker.addr)],
+                    piece_length: Some(16384),
+                },
+                &librqbit::spawn_utils::BlockingSpawner::new(2),
+            )
+            .await
+            .unwrap();
+            let bytes = res.as_bytes().unwrap().to_vec();
+            let session = librqbit::Session::new_with_opts(
+                seed_root.clone(),
+                librqbit::SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    fastresume: false,
+                    listen: Some(librqbit::ListenerOptions {
+                        mode: librqbit::ListenerMode::TcpOnly,
+                        listen_addr: "127.0.0.1:0".parse().unwrap(),
+                        enable_upnp_port_forwarding: false,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let handle = session
+                .add_torrent(
+                    librqbit::AddTorrent::from_bytes(bytes.clone()),
+                    Some(librqbit::AddTorrentOptions {
+                        output_folder: Some(seed_root.to_string_lossy().into_owned()),
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            handle.wait_until_initialized().await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handle.stats().finished && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(handle.stats().finished, "seeder did not finish checking");
+            let addr = session.listen_addr().expect("seeder listen addr");
+            peers.lock().unwrap().push(addr);
+            (bytes, session)
+        });
+        let torrent = tmp.join("hash.torrent");
+        write_file(&torrent, &torrent_bytes);
+
+        let mut cfg = engine_config(&leech_data, &leech_downloads);
+        cfg.security.check_after_complete = true;
+        let handle = EngineHandle::spawn(cfg, Arc::new(|| {}));
+        wait_until(&handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready
+        });
+        add_and_confirm(&handle, vec![torrent]);
+        let done = wait_until(&handle, Duration::from_secs(30), |s| {
+            s.torrents.iter().any(|t| {
+                matches!(
+                    t.safety.hashes,
+                    Some(HashCheck::Ready(_)) | Some(HashCheck::Failed)
+                )
+            })
+        });
+        let row = &done.torrents[0];
+        #[cfg(windows)]
+        assert!(row.safety.scan.is_some());
+        #[cfg(not(windows))]
+        assert!(row.safety.scan.is_none());
+        let expected =
+            crate::update::sha256_file(&leech_downloads.join("Проверка хеша").join("payload.bin"))
+                .unwrap();
+        match row.safety.hashes.as_ref().unwrap() {
+            HashCheck::Ready(digests) => {
+                assert_eq!(digests.len(), 1);
+                assert_eq!(digests[0].sha256, expected);
+                assert!(digests[0].name.ends_with("payload.bin"));
+            }
+            other => panic!("unexpected hash state: {other:?}"),
+        }
+        handle.shutdown();
+        assert!(load_state(&leech_data).torrents[0].finished);
+        let mut cfg = engine_config(&leech_data, &leech_downloads);
+        cfg.security.check_after_complete = true;
+        let restored_handle = EngineHandle::spawn(cfg, Arc::new(|| {}));
+        let restored = wait_until(&restored_handle, Duration::from_secs(30), |s| {
+            s.load == LoadState::Ready && s.torrents.len() == 1
+        });
+        assert!(restored.torrents[0].safety.hashes.is_none());
+        thread::sleep(Duration::from_millis(600));
+        let settled = restored_handle.snapshot();
+        assert!(
+            settled.torrents[0].safety.hashes.is_none(),
+            "{:?}",
+            settled.torrents[0].safety
+        );
+        assert!(settled.torrents[0].safety.scan.is_none());
+        restored_handle.shutdown();
+        rt.block_on(seed_session.stop());
+        drop(tracker);
+    }
+
+    #[test]
     fn seeding_rules_decide_auto_pause() {
         assert!(should_pause_finished(true, None, 0, 100));
         assert!(!should_pause_finished(false, None, 500, 100));
@@ -3095,6 +3451,7 @@ mod tests {
                     auto_paused: false,
                     download_root: Some(downloads.clone()),
                     only_files: None,
+                    finished: false,
                 },
                 TorrentRecord {
                     info_hash: "deadbeef".to_owned(),
@@ -3106,6 +3463,7 @@ mod tests {
                     auto_paused: false,
                     download_root: None,
                     only_files: None,
+                    finished: false,
                 },
             ],
         };
@@ -3602,6 +3960,7 @@ mod tests {
                     auto_paused: false,
                     download_root: Some(downloads.clone()),
                     only_files: None,
+                    finished: false,
                 }],
             },
         )
