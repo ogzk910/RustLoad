@@ -21,10 +21,11 @@ use tracing::{info, warn};
 
 use crate::format::{sanitize_folder_name, unique_folder_path};
 use crate::i18n::{Language, pick};
+#[cfg(windows)]
+use crate::model::CheckState;
 use crate::model::{
-    Banner, CheckState, EngineSnapshot, FatalError, FileDigest, HashCheck, LoadState,
-    PendingAddView, PendingFileView, RawStats, SafetyView, TorrentStatus, TorrentView,
-    derive_status,
+    Banner, EngineSnapshot, FatalError, FileDigest, HashCheck, LoadState, PendingAddView,
+    PendingFileView, RawStats, SafetyView, TorrentStatus, TorrentView, derive_status,
 };
 use crate::paths::{check_download_dir_ready, validate_writable_dir};
 use crate::source::{magnet_display_label, parse_magnet_info_hash};
@@ -453,6 +454,7 @@ struct SafetyOutcome {
 }
 
 enum SafetyResult {
+    #[cfg(windows)]
     Scan(CheckState),
     Hashes(HashCheck),
 }
@@ -1421,6 +1423,7 @@ impl Engine {
             return;
         }
         match outcome.result {
+            #[cfg(windows)]
             SafetyResult::Scan(state) => {
                 self.rows[idx].safety.scan = Some(state.clone());
                 if state == CheckState::Threats {
