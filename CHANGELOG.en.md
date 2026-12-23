@@ -2,6 +2,16 @@
 
 The format follows Keep a Changelog. Versions follow SemVer.
 
+## [0.2.1] - 2026-12-23
+
+### Added
+
+- Security section in Settings: post-download file check (off by default) that computes SHA-256 for downloaded files and scans the folder with local Microsoft Defender on Windows. Results are shown in the download row, and hashes can be copied.
+
+### Fixed
+
+- The window no longer freezes on close: stopping the librqbit session no longer blocks the UI for a second, and closing during post-download checks does not wait for background tasks.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
