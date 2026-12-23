@@ -70,6 +70,13 @@ impl SpeedSettings {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecuritySettings {
+    /// Off by default: compute SHA-256 and run Microsoft Defender after completion.
+    pub check_after_complete: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct BehaviorSettings {
@@ -111,6 +118,8 @@ pub struct Config {
     #[serde(default)]
     pub network: NetworkSettings,
     #[serde(default)]
+    pub security: SecuritySettings,
+    #[serde(default)]
     pub window: Option<WindowPlacement>,
     #[serde(default)]
     pub whats_new_seen: Option<String>,
@@ -130,6 +139,8 @@ pub struct TorrentRecord {
     pub download_root: Option<PathBuf>,
     #[serde(default)]
     pub only_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -209,6 +220,7 @@ pub fn set_auto_check_updates(
         speed: SpeedSettings::default(),
         behavior: BehaviorSettings::default(),
         network: NetworkSettings::default(),
+        security: SecuritySettings::default(),
         window: None,
         whats_new_seen: None,
     };
@@ -316,6 +328,7 @@ mod tests {
             auto_paused: false,
             download_root: None,
             only_files: None,
+            finished: false,
         }
     }
 
@@ -327,6 +340,7 @@ mod tests {
             speed: SpeedSettings::default(),
             behavior: BehaviorSettings::default(),
             network: NetworkSettings::default(),
+            security: SecuritySettings::default(),
             window: None,
             whats_new_seen: None,
         }
@@ -453,6 +467,7 @@ mod tests {
             speed: SpeedSettings::default(),
             behavior: BehaviorSettings::default(),
             network: NetworkSettings::default(),
+            security: SecuritySettings::default(),
             window: None,
             whats_new_seen: None,
         };
@@ -472,6 +487,29 @@ mod tests {
                 .behavior
                 .auto_check_updates
         );
+    }
+
+    #[test]
+    fn legacy_config_keeps_post_download_checks_off() {
+        let tmp = TempDir::new("store-security-legacy");
+        write_file(
+            &tmp.join("config.json"),
+            br#"{"download_dir":"C:/Downloads/RustLoad","theme":"Dark"}"#,
+        );
+        let defaults = config(tmp.join("downloads"), ThemeChoice::Light);
+        let loaded = load_config(tmp.path(), defaults);
+        assert!(!loaded.security.check_after_complete);
+    }
+
+    #[test]
+    fn security_settings_roundtrip() {
+        let tmp = TempDir::new("store-security");
+        let defaults = config(tmp.path().join("downloads"), ThemeChoice::Dark);
+        let mut cfg = config(tmp.path().join("downloads"), ThemeChoice::Dark);
+        cfg.security.check_after_complete = true;
+        save_config(tmp.path(), &cfg).unwrap();
+        let loaded = load_config(tmp.path(), defaults);
+        assert!(loaded.security.check_after_complete);
     }
 
     #[test]

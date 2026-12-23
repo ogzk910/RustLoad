@@ -1136,6 +1136,7 @@ mod tests {
             status,
             output_folder: PathBuf::from("C:/Downloads/a"),
             folder_exists: true,
+            safety: Default::default(),
         }
     }
 

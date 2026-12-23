@@ -2,6 +2,34 @@ use std::path::PathBuf;
 
 use crate::i18n::Language;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckState {
+    Running,
+    Clean,
+    Threats,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDigest {
+    pub name: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HashCheck {
+    Running,
+    Ready(Vec<FileDigest>),
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafetyView {
+    pub scan: Option<CheckState>,
+    pub hashes: Option<HashCheck>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TorrentStatus {
     Connecting,
@@ -37,6 +65,7 @@ pub struct TorrentView {
     pub status: TorrentStatus,
     pub output_folder: PathBuf,
     pub folder_exists: bool,
+    pub safety: SafetyView,
 }
 
 impl TorrentView {
@@ -232,6 +261,7 @@ mod tests {
             status,
             output_folder: PathBuf::from("C:/Downloads/x"),
             folder_exists: true,
+            safety: SafetyView::default(),
         }
     }
 

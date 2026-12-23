@@ -18,10 +18,11 @@ pub enum Icon {
     Maximize,
     Restore,
     Settings,
+    Copy,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 16] = [
+    pub const ALL: [Icon; 17] = [
         Icon::Folder,
         Icon::Download,
         Icon::Upload,
@@ -38,6 +39,7 @@ impl Icon {
         Icon::Maximize,
         Icon::Restore,
         Icon::Settings,
+        Icon::Copy,
     ];
 }
 
@@ -298,6 +300,18 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             gear.push(gear[0]);
             paint_path(painter, &m, &gear, width, color);
             painter.circle_stroke(m(12.0, 12.0), 2.6 * unit - width / 2.0, stroke);
+        }
+        Icon::Copy => {
+            let front = rounded_rect_points(4.0, 4.0, 12.0, 12.0, 2.0);
+            paint_path(painter, &m, &front, width, color);
+            let mut back = vec![pos2(8.0, 8.0), pos2(18.0, 8.0)];
+            back.extend(arc_points(pos2(18.0, 10.0), 2.0, -90.0, 90.0, 8));
+            back.push(pos2(20.0, 18.0));
+            back.extend(arc_points(pos2(18.0, 18.0), 2.0, 0.0, 90.0, 8));
+            back.push(pos2(10.0, 20.0));
+            back.extend(arc_points(pos2(10.0, 18.0), 2.0, 90.0, 90.0, 8));
+            back.push(pos2(8.0, 16.0));
+            paint_path(painter, &m, &back, width, color);
         }
     }
 }

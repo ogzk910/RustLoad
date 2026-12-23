@@ -9,6 +9,7 @@ use eframe::egui;
 
 use crate::app_ui::{SUPPORT_URL, SettingsDraft, UiAction, UiState, UpdateView, draw_app};
 use crate::changelog::release_notes;
+use crate::clipboard;
 use crate::engine::{EngineCommand, EngineHandle};
 use crate::i18n::{Language, pick};
 use crate::ipc::IpcServer;
@@ -17,8 +18,8 @@ use crate::paths::validate_writable_dir;
 use crate::source::{TorrentSource, parse_source};
 use crate::startup::apply_autostart;
 use crate::store::{
-    BehaviorSettings, Config, NetworkSettings, SpeedSettings, ThemeChoice, WindowPlacement,
-    save_config,
+    BehaviorSettings, Config, NetworkSettings, SecuritySettings, SpeedSettings, ThemeChoice,
+    WindowPlacement, save_config,
 };
 use crate::taskbar::TaskbarProgress;
 use crate::theme::{self, ThemeMode};
@@ -622,6 +623,9 @@ impl RustLoadApp {
             start_minimized: draft.start_minimized,
             auto_check_updates: draft.auto_check_updates,
         };
+        self.config.security = SecuritySettings {
+            check_after_complete: draft.check_after_complete,
+        };
         if let Err(err) = save_config(&self.data_dir, &self.config) {
             tracing::warn!(error = %format!("{err:#}"), "failed to save config");
             self.settings_error(pick(
@@ -640,6 +644,7 @@ impl RustLoadApp {
         self.handle.send(EngineCommand::UpdateSettings {
             speed,
             language: draft.language,
+            security: self.config.security.clone(),
         });
         ctx.request_repaint();
     }
@@ -659,6 +664,7 @@ impl RustLoadApp {
         self.handle.send(EngineCommand::UpdateSettings {
             speed: self.config.speed.clone(),
             language: lang,
+            security: self.config.security.clone(),
         });
         ctx.request_repaint();
     }
@@ -741,6 +747,21 @@ impl RustLoadApp {
             UiAction::OpenFolder(path) => {
                 if path.is_dir() {
                     open_path(&path);
+                }
+            }
+            UiAction::CopyText(text) => {
+                if clipboard::write_text(&text) {
+                    self.ui.local_banner = Some(Banner::info(pick(
+                        self.ui.lang,
+                        "Скопировано в буфер обмена",
+                        "Copied to clipboard",
+                    )));
+                } else {
+                    self.ui.local_banner = Some(Banner::error(pick(
+                        self.ui.lang,
+                        "Не удалось скопировать",
+                        "Could not copy",
+                    )));
                 }
             }
             UiAction::ConfirmRemove {

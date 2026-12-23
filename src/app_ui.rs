@@ -17,8 +17,8 @@ use crate::format::{
 use crate::i18n::{Language, pick};
 use crate::icons::{self, Icon};
 use crate::model::{
-    Banner, EngineSnapshot, FatalError, LoadState, PendingAddView, PendingFileView, TorrentStatus,
-    TorrentView,
+    Banner, CheckState, EngineSnapshot, FatalError, HashCheck, LoadState, PendingAddView,
+    PendingFileView, SafetyView, TorrentStatus, TorrentView,
 };
 use crate::rail::{self, RailStyle};
 use crate::store::Config;
@@ -47,6 +47,7 @@ pub enum UiAction {
     Resume(String),
     Retry(String),
     OpenFolder(PathBuf),
+    CopyText(String),
     ConfirmRemove {
         info_hash: String,
         delete_files: bool,
@@ -114,6 +115,7 @@ pub struct SettingsDraft {
     pub listen_port: String,
     pub proxy_url: String,
     pub upnp: bool,
+    pub check_after_complete: bool,
     pub error: Option<String>,
 }
 
@@ -171,6 +173,7 @@ impl SettingsDraft {
             listen_port: format_port_input(config.network.listen_port),
             proxy_url: config.network.proxy_url.clone().unwrap_or_default(),
             upnp: config.network.upnp,
+            check_after_complete: config.security.check_after_complete,
             error: None,
         }
     }
@@ -1212,10 +1215,7 @@ fn draw_shell(
         Stroke::new(1.0, pal.border),
     );
 
-    let banner = state
-        .local_banner
-        .clone()
-        .or_else(|| state.snapshot.banner.clone());
+    let banner = active_banner(state.local_banner.as_ref(), state.snapshot.banner.as_ref());
     let highlight = banner.as_ref().and_then(|b| b.highlight_hash.clone());
 
     let mut content_top = toolbar_bottom + 20.0;
@@ -1853,6 +1853,66 @@ enum RowAction {
     Retry(String),
     OpenFolder(PathBuf),
     Remove(String),
+    CopyText(String),
+}
+
+fn active_banner(local: Option<&Banner>, snapshot: Option<&Banner>) -> Option<Banner> {
+    if let Some(remote) = snapshot
+        && remote.is_error
+    {
+        return Some(remote.clone());
+    }
+    local.cloned().or_else(|| snapshot.cloned())
+}
+
+fn safety_parts(safety: &SafetyView, lang: Language) -> (Vec<String>, bool) {
+    let mut parts = Vec::new();
+    let mut danger = false;
+    if let Some(scan) = &safety.scan {
+        let text = match scan {
+            CheckState::Running => pick(lang, "Defender: проверяем…", "Defender: scanning…"),
+            CheckState::Clean => pick(lang, "Defender: чисто", "Defender: clean"),
+            CheckState::Threats => {
+                danger = true;
+                pick(lang, "Defender: угроза", "Defender: threat")
+            }
+            CheckState::Unavailable => pick(lang, "Defender: недоступен", "Defender: unavailable"),
+            CheckState::Failed => pick(lang, "Defender: ошибка", "Defender: failed"),
+        };
+        parts.push(text.to_owned());
+    }
+    if let Some(hashes) = &safety.hashes {
+        let text = match hashes {
+            HashCheck::Running => pick(lang, "SHA-256: считаем…", "SHA-256: computing…").to_owned(),
+            HashCheck::Ready(digests) => match digests.as_slice() {
+                [] => pick(lang, "SHA-256: нет файлов", "SHA-256: no files").to_owned(),
+                [one] => format!("SHA-256: {}…", &one.sha256[..one.sha256.len().min(12)]),
+                many => match lang {
+                    Language::Russian => format!("SHA-256: файлов {}", many.len()),
+                    Language::English => format!("SHA-256: {} files", many.len()),
+                },
+            },
+            HashCheck::Failed => pick(lang, "SHA-256: ошибка", "SHA-256: failed").to_owned(),
+        };
+        parts.push(text);
+    }
+    (parts, danger)
+}
+
+fn hash_copy_text(safety: &SafetyView) -> Option<String> {
+    let Some(HashCheck::Ready(digests)) = &safety.hashes else {
+        return None;
+    };
+    if digests.is_empty() {
+        return None;
+    }
+    Some(
+        digests
+            .iter()
+            .map(|digest| format!("{}  {}", digest.sha256, digest.name))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 fn of_total(progress: u64, total: u64, lang: Language) -> String {
@@ -1908,26 +1968,46 @@ fn row_meta(view: &TorrentView, pal: &Palette, lang: Language) -> (String, Color
                 Language::English => ratio_raw,
             };
             let uploaded = format_bytes_lang(view.uploaded_bytes, lang);
-            match lang {
-                Language::Russian => (
-                    format!("Раздаётся · рейтинг {ratio} · отдано {uploaded}"),
-                    pal.text_secondary,
-                ),
-                Language::English => (
-                    format!("Seeding · ratio {ratio} · uploaded {uploaded}"),
-                    pal.text_secondary,
-                ),
+            let mut meta = match lang {
+                Language::Russian => format!("Раздаётся · рейтинг {ratio} · отдано {uploaded}"),
+                Language::English => format!("Seeding · ratio {ratio} · uploaded {uploaded}"),
+            };
+            let (parts, danger) = safety_parts(&view.safety, lang);
+            for part in parts {
+                meta.push_str(" · ");
+                meta.push_str(&part);
             }
+            let color = if danger {
+                pal.danger
+            } else {
+                pal.text_secondary
+            };
+            (meta, color)
         }
         TorrentStatus::Queued => (
             pick(lang, "Ждёт своей очереди", "Waiting for a free slot").to_owned(),
             pal.text_muted,
         ),
-        TorrentStatus::Paused => (
-            of_total(view.progress_bytes, view.total_bytes, lang),
-            pal.text_muted,
-        ),
-        TorrentStatus::Completed => (format_bytes_lang(view.total_bytes, lang), pal.text_muted),
+        TorrentStatus::Paused => {
+            let mut meta = of_total(view.progress_bytes, view.total_bytes, lang);
+            let (parts, danger) = safety_parts(&view.safety, lang);
+            for part in parts {
+                meta.push_str(" · ");
+                meta.push_str(&part);
+            }
+            let color = if danger { pal.danger } else { pal.text_muted };
+            (meta, color)
+        }
+        TorrentStatus::Completed => {
+            let mut meta = format_bytes_lang(view.total_bytes, lang);
+            let (parts, danger) = safety_parts(&view.safety, lang);
+            for part in parts {
+                meta.push_str(" · ");
+                meta.push_str(&part);
+            }
+            let color = if danger { pal.danger } else { pal.text_muted };
+            (meta, color)
+        }
     }
 }
 
@@ -2201,6 +2281,15 @@ fn draw_row(
             buttons.push((Icon::Close, label_remove, RowAction::Remove(hash.clone())));
         }
     }
+    if matches!(
+        view.status,
+        TorrentStatus::Completed | TorrentStatus::Seeding | TorrentStatus::Paused
+    ) && let Some(text) = hash_copy_text(&view.safety)
+    {
+        let label = pick(lang, "Скопировать SHA-256", "Copy SHA-256");
+        let index = buttons.len().saturating_sub(1);
+        buttons.insert(index, (Icon::Copy, label, RowAction::CopyText(text)));
+    }
 
     let actions_w = buttons.len() as f32 * ICON_BTN;
     let actions_left = inner.right() - actions_w;
@@ -2217,6 +2306,7 @@ fn draw_row(
                 RowAction::Retry(h) => actions.push(UiAction::Retry(h.clone())),
                 RowAction::OpenFolder(path) => actions.push(UiAction::OpenFolder(path.clone())),
                 RowAction::Remove(h) => *modal = Some(h.clone()),
+                RowAction::CopyText(text) => actions.push(UiAction::CopyText(text.clone())),
             }
         }
     }
@@ -4214,6 +4304,34 @@ fn draw_settings_modal(
                         divider(ui, row);
 
                         ui.add_space(16.0);
+                        settings_section_title(ui, width, pick(lang, "Безопасность", "Security"), pal);
+
+                        let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                        let title = pick(
+                            lang,
+                            "Проверять файлы после завершения",
+                            "Check files after completion",
+                        );
+                        let hint = pick(
+                            lang,
+                            "Считать SHA-256 скачанных файлов и проверять их Microsoft Defender в Windows",
+                            "Compute SHA-256 of downloaded files and scan them with Microsoft Defender on Windows",
+                        );
+                        focus_ids.push(settings_checkbox_id(ui, row, "check_after_complete"));
+                        if settings_checkbox(
+                            ui,
+                            row,
+                            "check_after_complete",
+                            title,
+                            hint,
+                            draft.check_after_complete,
+                            pal,
+                        ) {
+                            draft.check_after_complete = !draft.check_after_complete;
+                        }
+                        divider(ui, row);
+
+                        ui.add_space(16.0);
                         settings_section_title(ui, width, pick(lang, "Обновления", "Updates"), pal);
 
                         if cfg!(windows) {
@@ -4639,6 +4757,7 @@ mod tests {
             status,
             output_folder: PathBuf::from(format!(r"C:\Users\Maxim\Downloads\RustLoad\{name}")),
             folder_exists: true,
+            safety: Default::default(),
         }
     }
 
@@ -4974,6 +5093,7 @@ mod tests {
             speed: SpeedSettings::default(),
             behavior: BehaviorSettings::default(),
             network: crate::store::NetworkSettings::default(),
+            security: crate::store::SecuritySettings::default(),
             window: None,
             whats_new_seen: None,
         }
@@ -5021,18 +5141,33 @@ mod tests {
         h.get_by_role_and_label(Role::TextInput, "SOCKS5-прокси");
         h.get_by_label("Пробрасывать порт через UPnP");
 
+        h.get_by_label("Проверять файлы после завершения")
+            .scroll_to_me();
+        h.run();
+        assert!(!h.state().ui.settings.as_ref().unwrap().check_after_complete);
+        h.get_by_label("Проверять файлы после завершения").click();
+        h.run();
+        assert!(h.state().ui.settings.as_ref().unwrap().check_after_complete);
+
+        h.get_by_label("English").scroll_to_me();
+        h.run();
         h.get_by_label("English").click();
         h.run();
         assert_eq!(
             h.state().ui.settings.as_ref().unwrap().language,
             Language::English
         );
+        h.get_by_label("Светлая").scroll_to_me();
+        h.run();
         h.get_by_label("Светлая").click();
         h.run();
         assert_eq!(
             h.state().ui.settings.as_ref().unwrap().theme,
             ThemeMode::Light
         );
+        h.get_by_label("Запускать при входе в систему")
+            .scroll_to_me();
+        h.run();
         h.get_by_label("Запускать при входе в систему").click();
         h.run();
         assert!(h.state().ui.settings.as_ref().unwrap().start_with_windows);
@@ -5071,6 +5206,7 @@ mod tests {
         assert_eq!(saved.listen_port, "51413");
         assert_eq!(saved.proxy_url, "socks5://127.0.0.1:1080");
         assert!(!saved.upnp);
+        assert!(saved.check_after_complete);
 
         h.get_by_label("Отмена").click();
         h.run();
@@ -5401,6 +5537,97 @@ mod tests {
         h.get_by_label("Первый и ещё 1 · 2,0 ГБ");
         h.get_by_label("Каждый торрент получит отдельную папку внутри выбранной");
         h.get_by_label("Папка недоступна для записи: нет доступа");
+    }
+
+    #[test]
+    fn completed_row_shows_safety_and_copies_hash() {
+        use crate::model::{CheckState, FileDigest, HashCheck, SafetyView};
+        let mut row = view(
+            "done",
+            "linux.iso",
+            TorrentStatus::Completed,
+            1024,
+            1024,
+            0,
+            0,
+            None,
+        );
+        let hash = "ab".repeat(32);
+        row.safety = SafetyView {
+            scan: Some(CheckState::Clean),
+            hashes: Some(HashCheck::Ready(vec![FileDigest {
+                name: "linux.iso".to_owned(),
+                sha256: hash.clone(),
+            }])),
+        };
+        let mut h = harness(
+            UiState::new(base_snapshot(vec![row]), ThemeMode::Dark),
+            (1000.0, 680.0),
+        );
+        h.run();
+        let expected_meta = format!("1,0 КБ · Defender: чисто · SHA-256: {}…", &hash[..12]);
+        h.get_by_label(&expected_meta);
+        h.get_by_label("Скопировать SHA-256").click();
+        h.run();
+        let actions = take_actions(&mut h);
+        assert!(
+            actions.contains(&UiAction::CopyText(format!("{hash}  linux.iso"))),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn active_banner_prefers_threat_error_over_local_info() {
+        let local = Banner::info("Скопировано в буфер обмена");
+        let threat = Banner::error("Microsoft Defender нашёл угрозу");
+        assert_eq!(
+            active_banner(Some(&local), Some(&threat)),
+            Some(threat.clone())
+        );
+        assert_eq!(active_banner(Some(&local), None), Some(local.clone()));
+        assert_eq!(
+            active_banner(None, Some(&Banner::info("Обычное сообщение"))),
+            Some(Banner::info("Обычное сообщение"))
+        );
+    }
+
+    #[test]
+    fn safety_parts_and_hash_copy_text() {
+        use crate::model::{CheckState, FileDigest, HashCheck, SafetyView};
+        let threats = SafetyView {
+            scan: Some(CheckState::Threats),
+            hashes: None,
+        };
+        let (parts, danger) = safety_parts(&threats, Language::Russian);
+        assert!(danger);
+        assert!(parts.iter().any(|part| part.contains("угроза")));
+        let running = SafetyView {
+            scan: Some(CheckState::Running),
+            hashes: Some(HashCheck::Running),
+        };
+        let (parts, danger) = safety_parts(&running, Language::Russian);
+        assert!(!danger);
+        assert!(parts.iter().any(|part| part.contains("проверяем")));
+        let digests = vec![
+            FileDigest {
+                name: "a.bin".to_owned(),
+                sha256: "11".repeat(32),
+            },
+            FileDigest {
+                name: "b.bin".to_owned(),
+                sha256: "22".repeat(32),
+            },
+        ];
+        let safety = SafetyView {
+            scan: Some(CheckState::Unavailable),
+            hashes: Some(HashCheck::Ready(digests)),
+        };
+        assert_eq!(
+            hash_copy_text(&safety).unwrap(),
+            format!("{}  a.bin\n{}  b.bin", "11".repeat(32), "22".repeat(32))
+        );
+        let (parts, _) = safety_parts(&safety, Language::English);
+        assert!(parts.iter().any(|part| part.contains("SHA-256: 2")));
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod model;
 pub mod paths;
 pub mod payload;
 pub mod rail;
+pub mod safety;
 #[cfg(windows)]
 pub mod setup_ui;
 pub mod source;
