@@ -17,7 +17,8 @@ use rustload::ipc::{forward_items_with_retry, start_ipc_server};
 use rustload::paths::Paths;
 use rustload::source::{TorrentSource, parse_source};
 use rustload::store::{
-    BehaviorSettings, Config, NetworkSettings, SpeedSettings, load_config, system_theme,
+    BehaviorSettings, Config, NetworkSettings, SecuritySettings, SpeedSettings, load_config,
+    system_theme,
 };
 use rustload::tray::Tray;
 use rustload::tuning::{TuningProfile, probe_hardware};
@@ -150,6 +151,7 @@ fn run() -> Result<()> {
         speed: SpeedSettings::default(),
         behavior: BehaviorSettings::default(),
         network: NetworkSettings::default(),
+        security: SecuritySettings::default(),
         window: None,
         whats_new_seen: None,
     };
@@ -216,6 +218,7 @@ fn run() -> Result<()> {
                     tuning,
                     speed: config.speed.clone(),
                     network: config.network.clone(),
+                    security: config.security.clone(),
                     language: config.language,
                 },
                 on_update,
