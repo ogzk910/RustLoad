@@ -209,7 +209,7 @@ jobs:
 
   macos:
     name: macOS universal
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout
